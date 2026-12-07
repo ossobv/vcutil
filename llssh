@@ -1,5 +1,5 @@
 #!/usr/bin/python
-# llssh (part of ossobv/vcutil) // wdoekes/2024-2025 // Public Domain
+# llssh (part of ossobv/vcutil) // wdoekes/2024-2026 // Public Domain
 #
 # Helper script to ssh to (otherwise unconfigured) link-local IPv6 peers
 # from Cumulus switches.
@@ -28,13 +28,23 @@ from __future__ import print_function
 import sys
 from json import dumps, loads
 from os import environ, execve
-from subprocess import CalledProcessError, check_output
+from subprocess import CalledProcessError, check_output as check_output_orig
 from unittest import TestCase, main as unittest_main
 
 try:
     FileNotFoundError
 except NameError:
     FileNotFoundError = IOError  # python2
+
+
+def check_output(*args, **kwargs):
+    """
+    Python2/3 safe check_output which returns a string.
+    """
+    ret = check_output_orig(*args, **kwargs)
+    if not isinstance(ret, str):
+        ret = ret.decode('utf-8', 'replace')
+    return ret
 
 
 def lldpcli_show_neighbors():
@@ -49,7 +59,6 @@ def lldpcli_show_neighbors():
     except (CalledProcessError, FileNotFoundError):
         output = check_output([
             'sudo', 'lldpcli', 'show', 'neighbors', '-f', 'json0'])
-    output = output.decode('utf-8', 'replace')
     return output
 
 
