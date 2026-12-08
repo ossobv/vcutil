@@ -266,7 +266,7 @@ enum_systemd_certs() {
 }
 
 enum_vault_certs() {
-    find /etc/vault.d/ -type f -name '*.hcl' -print0 2>/dev/null |
+    find /etc/openbao/ /etc/vault.d/ -type f -name '*.hcl' -print0 2>/dev/null |
     xargs --no-run-if-empty -0 sed -ne "
         s/^$s*tls_cert_file$s*=$s*\"\([^\"]*\)\".*/\1/p"
 }
