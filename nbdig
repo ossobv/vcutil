@@ -55,6 +55,13 @@ class UserError(ValueError):
     pass
 
 
+def id_chunks(ids):
+    # Batch id lookups to avoid hitting Request Header Fields Too Large.
+    # 1000 ids could easily take up to 16KB of URI.
+    for i in range(0, len(ids), 100):
+        yield ids[i:i + 100]
+
+
 def data_netstr2ip(s):
     """
     '1.2.3.4/24' -> IPv4Address('1.2.3.4')
@@ -237,28 +244,15 @@ class ThinNetboxWrapper:
         url = f'{self._config.api_url}{path}'
         return self._get(url, params=filters)
 
-    def find_hostname(self, hostfragment, load_interfaces, load_properties):
-        if '*' in hostfragment or '?' in hostfragment:
-            params = [
-                ('name__ic', part)
-                for part in re_split('[*?]+', hostfragment) if part]
-            # Alas. Multilpe name-searches will do an OR search. Take the
-            # largest string and hope it's the most narrow match.
-            params.sort(key=(lambda x: (-len(x[1]), x[1])))
-            params = params[0:1]
-            # Turn into a regex.
-            re_match = re_compile(glob_to_re(hostfragment), IGNORECASE)
-        else:
-            params = [('name__isw', hostfragment)]  # startswith!
-            # Turn into a regex. Make it a startswith match for now.
-            re_match = re_compile(glob_to_re(hostfragment + '*'), IGNORECASE)
-
-        assert load_interfaces in (False, True), load_interfaces
-
+    @staticmethod
+    def _parse_properties(load_properties):
+        """
+        Split -p arguments into API filter params and property names to show
+        """
+        params = []
         show_properties = []
-        load_properties = load_properties or ()
 
-        for prop in load_properties:
+        for prop in (load_properties or ()):
             # See API docs:
             # https://demo.netbox.dev/static/docs/rest-api/filtering/
             if '=' in prop:
@@ -289,10 +283,10 @@ class ThinNetboxWrapper:
             if prop_lookup not in show_properties:
                 show_properties.append(prop_lookup)
 
-        # We'll need to get all the info in a second run. For large resultsets
-        # we want to trim them by globbing name first.
-        params.extend([('brief', 1), ('limit', 1000)])
+        return params, show_properties
 
+    @staticmethod
+    def _split_dev_vm_params(params):
         # Rename status=inventory to status=paused for VMs and vice versa.
         dev_params = [
             ('status', 'inventory') if kv == ('status', 'paused') else kv
@@ -300,6 +294,44 @@ class ThinNetboxWrapper:
         vm_params = [
             ('status', 'paused') if kv == ('status', 'inventory') else kv
             for kv in params]
+        return dev_params, vm_params
+
+    def _get_by_ids(self, pth, ids, params=()):
+        for ids_chunk in id_chunks(ids):
+            query = [('id', id_) for id_ in ids_chunk]
+            query.extend(params)
+            query.extend([('limit', 1000), ('exclude', 'config_context')])
+            pages = self._get_query(pth, query).json()
+            assert pages['next'] is None, NotImplemented  # pagination
+            yield from pages['results']
+
+    def find_hostname(self, hostfragment, load_interfaces, load_properties):
+        if '*' in hostfragment or '?' in hostfragment:
+            params = [
+                ('name__ic', part)
+                for part in re_split('[*?]+', hostfragment) if part]
+            # Alas. Multilpe name-searches will do an OR search. Take the
+            # largest string and hope it's the most narrow match.
+            params.sort(key=(lambda x: (-len(x[1]), x[1])))
+            params = params[0:1]
+            # Turn into a regex.
+            re_match = re_compile(glob_to_re(hostfragment), IGNORECASE)
+        else:
+            params = [('name__isw', hostfragment)]  # startswith!
+            # Turn into a regex. Make it a startswith match for now.
+            re_match = re_compile(glob_to_re(hostfragment + '*'), IGNORECASE)
+
+        assert load_interfaces in (False, True), load_interfaces
+
+        filter_params, show_properties = self._parse_properties(
+            load_properties)
+        params.extend(filter_params)
+
+        # We'll need to get all the info in a second run. For large resultsets
+        # we want to trim them by globbing name first.
+        params.extend([('brief', 1), ('limit', 1000)])
+
+        dev_params, vm_params = self._split_dev_vm_params(params)
 
         # Get device/VM ids.
         dev_ids, dev_ids_x = self._search_for_ids(
@@ -318,29 +350,15 @@ class ThinNetboxWrapper:
         for pth, lookup_key, ids in (
                 (self.NB_DEVS, 'device_id', dev_ids),
                 (self.NB_VMS, 'virtual_machine_id', vm_ids)):
-            # We must batch the requests to avoid hitting Request Header
-            # Fields Too Large.
-            CHUNK_SIZE = 100  # 1000 could easily take up to 16KB of URI
-            for ids_chunk in [
-                    ids[i:i + CHUNK_SIZE]
-                    for i in range(0, len(ids), CHUNK_SIZE)]:
-                # Get interface infos.
-                if load_interfaces:
-                    interfaces_by_id = self._find_interfaces(
-                        lookup_key, ids_chunk)
-                else:
-                    interfaces_by_id = {}
+            if load_interfaces:
+                interfaces_by_id = self._find_interfaces(lookup_key, ids)
+            else:
+                interfaces_by_id = {}
 
-                # Get host infos.
-                params = [('id', id_) for id_ in ids_chunk]
-                params.extend([('limit', 1000), ('exclude', 'config_context')])
-                ret = self._get_query(pth, params)
-                pages = ret.json()
-                assert pages['next'] is None, NotImplemented  # pagination
-                for dev_or_vm in pages['results']:
-                    hosts.append(self._nb_device_or_vm_to_host(
-                        dev_or_vm, interfaces_by_id=interfaces_by_id,
-                        show_properties=show_properties))
+            for dev_or_vm in self._get_by_ids(pth, ids):
+                hosts.append(self._nb_device_or_vm_to_host(
+                    dev_or_vm, interfaces_by_id=interfaces_by_id,
+                    show_properties=show_properties))
 
         # Sort, and cope with Nones.
         hosts.sort(key=(lambda x: (x.name or '')))
@@ -372,6 +390,10 @@ class ThinNetboxWrapper:
         elif info['status']['value'] in ('active',):
             warn(f'{name}: no primary IP set')
 
+        details = self._details(info, show_properties)
+        return Host(name=name, ip_addresses=ip_addresses, details=details)
+
+    def _details(self, info, show_properties):
         def kv(k, v):
             if isinstance(v, dict):
                 if 'slug' in v:
@@ -384,43 +406,44 @@ class ThinNetboxWrapper:
                     assert False, v
             return '{}={}'.format(k, v or '')
 
-        details = ' '.join(kv(k, v) for k, v in self._nb_extract_properties(
+        return ' '.join(kv(k, v) for k, v in self._nb_extract_properties(
             info, show_properties))
-
-        return Host(name=name, ip_addresses=ip_addresses, details=details)
 
     def _find_interfaces(self, lookup_key, ids):
         assert lookup_key in ('device_id', 'virtual_machine_id'), lookup_key
         lookup_short = lookup_key[0:-3]  # 'device', 'virtual_machine'
 
-        params = [(lookup_key, id_) for id_ in ids]
-        params.append(('limit', 1000))
-        ret = self._get_query(self.NB_IPADDR, params)
-
         interfaces_by_id = {}
-        while True:
-            pages = ret.json()
+        for ids_chunk in id_chunks(ids):
+            params = [(lookup_key, id_) for id_ in ids_chunk]
+            params.append(('limit', 1000))
+            ret = self._get_query(self.NB_IPADDR, params)
 
-            for interface in pages['results']:
-                assert is_known_family(interface), (
-                    interface['id'], interface['address'], interface['family'])
-                assigned_address = data_netstr2ip(interface['address'])
-                assigned_vrf = (interface.get('vrf') or {}).get('rd', None)
-                assigned_to_id = interface['assigned_object'][lookup_short]['id']
-                assigned_iface = interface['assigned_object']['name']
+            while True:
+                pages = ret.json()
 
-                if assigned_to_id not in interfaces_by_id:
-                    interfaces_by_id[assigned_to_id] = []
-                assigned_name = (
-                    interface['dns_name'] or interface['description'])
-                interfaces_by_id[assigned_to_id].append(
-                    IpAddress(
-                        address=assigned_address, name=assigned_name,
-                        iface=assigned_iface, vrf=assigned_vrf))
+                for interface in pages['results']:
+                    assert is_known_family(interface), (
+                        interface['id'], interface['address'],
+                        interface['family'])
+                    assigned_address = data_netstr2ip(interface['address'])
+                    assigned_vrf = (interface.get('vrf') or {}).get('rd')
+                    assigned_object = interface['assigned_object']
+                    assigned_to_id = assigned_object[lookup_short]['id']
+                    assigned_iface = assigned_object['name']
 
-            if pages['next'] is None:
-                break
-            ret = self._get(pages['next'])
+                    if assigned_to_id not in interfaces_by_id:
+                        interfaces_by_id[assigned_to_id] = []
+                    assigned_name = (
+                        interface['dns_name'] or interface['description'])
+                    interfaces_by_id[assigned_to_id].append(
+                        IpAddress(
+                            address=assigned_address, name=assigned_name,
+                            iface=assigned_iface, vrf=assigned_vrf))
+
+                if pages['next'] is None:
+                    break
+                ret = self._get(pages['next'])
 
         return interfaces_by_id
 
@@ -479,7 +502,7 @@ class ThinNetboxWrapper:
 
         return ids, ids_exact
 
-    def find_ip_address(self, cidr):
+    def find_ip_address(self, cidr, load_properties=None):
         if isinstance(cidr, IPv6Network):
             is_net = (cidr.prefixlen != 128)
         elif isinstance(cidr, IPv4Network):
@@ -492,15 +515,50 @@ class ThinNetboxWrapper:
         pages = ret.json()
         assert pages['next'] is None, NotImplemented  # pagination
         try:
-            hosts = self._find_ip_address(pages)
+            owned_hosts = self._find_ip_address(pages)
         except KeyError as e:
             print(f'error: {e}', file=stderr)
             print('input: {}'.format(dumps(pages)), file=stderr)
             raise
 
+        if not load_properties:
+            return [host for owner, host in owned_hosts]
+        return self._add_owner_properties(owned_hosts, load_properties)
+
+    def _add_owner_properties(self, owned_hosts, load_properties):
+        """
+        Fill in Host.details from the owning device/VM
+
+        Filters (-p status=offline) drop hosts whose owner does not match,
+        including addresses that have no owner at all.
+        """
+        filter_params, show_properties = self._parse_properties(
+            load_properties)
+        dev_params, vm_params = self._split_dev_vm_params(filter_params)
+
+        details = {}
+        for kind, pth, params in (
+                ('device', self.NB_DEVS, dev_params),
+                ('virtual_machine', self.NB_VMS, vm_params)):
+            ids = sorted({
+                owner[1] for owner, host in owned_hosts
+                if owner and owner[0] == kind})
+            for info in self._get_by_ids(pth, ids, params):
+                details[(kind, info['id'])] = self._details(
+                    info, show_properties)
+
+        hosts = []
+        for owner, host in owned_hosts:
+            if owner in details:
+                hosts.append(host._replace(details=details[owner]))
+            elif owner is None and not filter_params:
+                hosts.append(host)
         return hosts
 
     def _find_ip_address(self, pages):
+        """
+        Return (owner, Host) tuples; owner is (kind, id) or None
+        """
         results = pages['results']
         assigned = []
         for address in results:
@@ -510,13 +568,16 @@ class ThinNetboxWrapper:
             assignment = address['assigned_object']
             iface = (assignment['name'] if assignment else None)
 
+            owner = None
             if assignment:
                 if 'virtual_machine' in assignment:
-                    name = assignment['virtual_machine']['name']
+                    kind = 'virtual_machine'
                 elif 'device' in assignment:
-                    name = assignment['device']['name']
+                    kind = 'device'
                 else:
                     raise NotImplementedError(assignment)
+                owner = (kind, assignment[kind]['id'])
+                name = assignment[kind]['name']
                 ip_name = address['dns_name'] or address['description']
             elif address['dns_name'] and address['description']:
                 name, ip_name = address['dns_name'], address['description']
@@ -527,7 +588,7 @@ class ThinNetboxWrapper:
             ipaddr = IpAddress(
                 address=ip_address, name=ip_name, iface=iface, vrf=vrf)
             host = Host(name=name, ip_addresses=[ipaddr])
-            assigned.append(host)
+            assigned.append((owner, host))
 
         if pages['count'] != len(assigned):
             raise ValueError('unhandled count: {}, got {}'.format(
@@ -705,11 +766,14 @@ def do_forward_lookup(nb, hostfragment, load_properties, verbose=False):
         show_ipaddresses(hosts)
 
 
-def do_reverse_lookup(nb, ip_or_cidr, tree=False, verbose=False):
+def do_reverse_lookup(
+        nb, ip_or_cidr, load_properties=None, tree=False, verbose=False):
     if not tree:
-        hosts = nb.find_ip_address(user_str2net(ip_or_cidr))
+        hosts = nb.find_ip_address(user_str2net(ip_or_cidr), load_properties)
         networks = None
-    elif tree and not verbose:
+    elif load_properties:
+        raise NotImplementedError('-x -t with -p not implemented')
+    elif not verbose:
         hosts = None
         networks = nb.find_networks(user_str2net(ip_or_cidr))
     else:
@@ -723,6 +787,8 @@ def do_reverse_lookup(nb, ip_or_cidr, tree=False, verbose=False):
     if verbose:
         assert hosts and not networks
         show_name_addr_iface_vrf(hosts)
+    elif hosts and load_properties:
+        show_name_addr_extra(hosts)
     elif hosts:
         assert not networks
         all_hostnames = set(h.safename for h in hosts)
@@ -767,7 +833,7 @@ def main():
         '-i', '--iface', metavar='IFACE', help='interface lookup')
     parser.add_argument(
         '-p', '--property', action='append', metavar='PROPERTY',
-        help=('extra properties to search/list for forward lookup; '
+        help=('extra properties to search/list for forward/reverse lookup; '
               'e.g. status, or status=offline to filter directly; or '
               'a custom field cf_machine_id=^2 that starts with a 2'))
     parser.add_argument(
@@ -801,9 +867,9 @@ def main():
                     nb, args.hostfragment, args.iface, args.property,
                     verbose=args.verbose)
         elif args.x is not None:
-            if args.property:
-                raise NotImplementedError('-x with -p not implemented')
-            do_reverse_lookup(nb, args.x, tree=args.tree, verbose=args.verbose)
+            do_reverse_lookup(
+                nb, args.x, args.property, tree=args.tree,
+                verbose=args.verbose)
         else:
             raise NotImplementedError('cannot get here')
     except (NotImplementedError, UserError) as e:
