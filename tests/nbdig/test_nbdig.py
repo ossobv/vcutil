@@ -636,3 +636,50 @@ class DefaultContextTest(NbdigTestCase):
         with self.assertRaisesRegex(
                 nbdig.StartupError, 'several default contexts'):
             self.config()
+
+
+class FamilyTest(NbdigTestCase):
+    def test_default_primary_ip_is_netbox_primary_ip(self):
+        # NetBox prefers IPv6 for primary_ip by default.
+        self.assertOutput(['walter.example.com'], '2001:db8::5\n')
+
+    def test_ipv4_primary(self):
+        self.assertOutput(['-4', 'walter.example.com'], '123.123.123.123\n')
+
+    def test_ipv6_primary(self):
+        self.assertOutput(['-6', 'walter.example.com'], '2001:db8::5\n')
+
+    def test_ipv6_primary_missing(self):
+        err = self.assertOutput(['-6', 'walter.internal.lan'], '')
+        self.assertIn('walter.internal.lan: no primary IPv6 set', err)
+
+    def test_list_ipv4(self):
+        self.assertOutput(['-4', 'walter'], (
+            'walter.example.com              123.123.123.123\n'
+            'walter.internal.lan             10.32.1.5\n'))
+
+    def test_iface_ipv4(self):
+        self.assertOutput(['-4', '-i', 'eth', 'walter'], (
+            '10.32.1.5\n'
+            '123.123.123.123\n'))
+        self.assertIn(
+            ('family', 4), self.fake.calls_to('/ipam/ip-addresses/')[-1])
+
+    def test_iface_ipv6_verbose_marks_v6_primary(self):
+        self.assertOutput(['-6', '-v', '-i', 'eth', 'walter.example.com'], (
+            'walter.example.com             [2001:db8::5]'
+            '                             eth0             -\n'))
+
+    def test_iface_ipv4_verbose_marks_v4_primary(self):
+        self.assertOutput(['-4', '-v', '-i', 'eth', 'walter.example.com'], (
+            'walter.example.com             [123.123.123.123] '
+            'eth0             -\n'))
+
+    def test_not_with_reverse_lookup(self):
+        code, out, err = self.nbdig('-4', '-x', '10.32.1.5')
+        self.assertEqual(code, 2)
+        self.assertIn('-4/-6 do not apply to -x', err)
+
+    def test_4_and_6_are_exclusive(self):
+        code, out, err = self.nbdig('-4', '-6', 'walter')
+        self.assertEqual(code, 2)

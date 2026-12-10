@@ -316,8 +316,10 @@ class ThinNetboxWrapper:
     NB_PREFIX = '/ipam/prefixes/'
     NB_VMS = '/virtualization/virtual-machines/'
 
-    def __init__(self, config):
+    def __init__(self, config, family=None):
+        assert family in (None, 4, 6), family
         self._config = config
+        self._family = family  # only IPv4 or IPv6 addresses for hosts
 
     def _get(self, url, **requests_kwargs):
         headers = {
@@ -459,7 +461,10 @@ class ThinNetboxWrapper:
         name = info['name']
         ip_addresses = []
 
-        primary_ip = info['primary_ip']
+        if self._family is None:
+            primary_ip = info['primary_ip']
+        else:
+            primary_ip = info[f'primary_ip{self._family}']
         if primary_ip is not None:
             primary_ip = IpAddress(
                 address=data_netstr2ip(primary_ip['address']),
@@ -476,7 +481,8 @@ class ThinNetboxWrapper:
         elif primary_ip is not None:
             ip_addresses.append(primary_ip)
         elif info['status']['value'] in ('active',):
-            warn(f'{name}: no primary IP set')
+            ipv = f'IPv{self._family}' if self._family else 'IP'
+            warn(f'{name}: no primary {ipv} set')
 
         details = self._details(info, show_properties)
         return Host(name=name, ip_addresses=ip_addresses, details=details)
@@ -504,6 +510,8 @@ class ThinNetboxWrapper:
         interfaces_by_id = {}
         for ids_chunk in id_chunks(ids):
             params = [(lookup_key, id_) for id_ in ids_chunk]
+            if self._family is not None:
+                params.append(('family', self._family))
             params.append(('limit', 1000))
             ret = self._get_query(self.NB_IPADDR, params)
 
@@ -936,6 +944,13 @@ def main():
         '-t', '--tree', action='store_true', help='show network tree for -x')
     parser.add_argument('-x', metavar='NET', help='reverse lookup (IP or net)')
     parser.add_argument('-v', '--verbose', action='store_true', help='verbose')
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument(
+        '-4', dest='family', action='store_const', const=4,
+        help='only IPv4 addresses (for host/interface lookups)')
+    family.add_argument(
+        '-6', dest='family', action='store_const', const=6,
+        help='only IPv6 addresses (for host/interface lookups)')
     parser.add_argument('hostfragment', nargs='?')
 
     args = parser.parse_args()
@@ -943,6 +958,8 @@ def main():
         parser.error("supply either 'hostfragment' or -x 'IP', not both")
     elif args.x is args.hostfragment is None:
         parser.error("requires at least one argument")
+    if args.x is not None and args.family is not None:
+        parser.error("-4/-6 do not apply to -x: the address picks the family")
 
     try:
         if args.config is None:
@@ -952,7 +969,7 @@ def main():
     except StartupError as e:
         parser.error(str(e))
 
-    nb = ThinNetboxWrapper(config)
+    nb = ThinNetboxWrapper(config, family=args.family)
     try:
         if args.hostfragment is not None:
             if args.iface is None:
