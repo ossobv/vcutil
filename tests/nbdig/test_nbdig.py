@@ -1,0 +1,481 @@
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from io import StringIO
+from ipaddress import ip_address, ip_interface, ip_network
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, mock
+import os
+import warnings
+
+BIN_DIR = Path(__file__).parent / '..' / '..'
+API_URL = 'https://netbox.invalid/api'
+
+
+def load_script_as_module(path, module_name=None):
+    if module_name is None:
+        module_name = Path(path).name
+    loader = SourceFileLoader(module_name, str(path))
+    spec = spec_from_loader(module_name, loader)
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+nbdig = load_script_as_module(BIN_DIR / 'nbdig')
+
+
+class FakeResponse(object):
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+class FakeNetbox(object):
+    """
+    Stands in for the NetBox REST API: holds objects the way NetBox 4.x
+    returns them and applies the (few) filters nbdig uses. Records the
+    calls, so tests can check what was asked.
+    """
+    def __init__(self):
+        self.devices = []
+        self.vms = []
+        self.interfaces = []        # dcim + virtualization interfaces
+        self.ip_addresses = []
+        self.mac_addresses = []
+        self.prefixes = []
+        self.calls = []
+        self._next_id = 1
+
+    def _id(self):
+        self._next_id += 1
+        return self._next_id
+
+    # ------------------------------------------------------------------
+    # Building the data
+    # ------------------------------------------------------------------
+
+    def add_host(self, name, kind='device', status='active', **extra):
+        host = {
+            'id': self._id(),
+            'name': name,
+            'status': {'value': status, 'label': status.title()},
+            'primary_ip': None,
+            'primary_ip4': None,
+            'primary_ip6': None,
+            'custom_fields': {},
+        }
+        if kind == 'device':
+            host['oob_ip'] = None
+            host['device_type'] = {'id': 1, 'slug': 'x11-generic'}
+        host.update(extra)
+        (self.devices if kind == 'device' else self.vms).append(host)
+        return host
+
+    def add_interface(self, host, name, mac=None, mgmt_only=False):
+        kind = 'device' if host in self.devices else 'virtual_machine'
+        iface = {
+            'id': self._id(),
+            'name': name,
+            kind: {'id': host['id'], 'name': host['name']},
+            'mgmt_only': mgmt_only,
+            'primary_mac_address': None,
+            '_kind': kind,
+        }
+        self.interfaces.append(iface)
+        if mac is not None:
+            self.add_mac(iface, mac)
+        return iface
+
+    def add_mac(self, iface, mac):
+        object_type = (
+            'dcim.interface' if iface['_kind'] == 'device'
+            else 'virtualization.vminterface')
+        rec = {
+            'id': self._id(),
+            'mac_address': mac.upper(),     # NetBox shows uppercase
+            'assigned_object_type': object_type,
+            'assigned_object_id': iface['id'],
+            'assigned_object': self._brief_iface(iface),
+        }
+        self.mac_addresses.append(rec)
+        if iface['primary_mac_address'] is None:
+            iface['primary_mac_address'] = {
+                'id': rec['id'], 'mac_address': rec['mac_address']}
+        return rec
+
+    def add_ip(self, address, iface=None, primary=False, oob=False,
+               vrf=None, dns_name='', description='', status='active'):
+        family = ip_interface(address).version
+        rec = {
+            'id': self._id(),
+            'address': address,
+            'family': {'value': family, 'label': f'IPv{family}'},
+            'vrf': ({'id': 1, 'name': vrf, 'rd': vrf} if vrf else None),
+            'status': {'value': status, 'label': status.title()},
+            'dns_name': dns_name,
+            'description': description,
+            'assigned_object_type': None,
+            'assigned_object_id': None,
+            'assigned_object': None,
+        }
+        if iface is not None:
+            rec['assigned_object_type'] = (
+                'dcim.interface' if iface['_kind'] == 'device'
+                else 'virtualization.vminterface')
+            rec['assigned_object_id'] = iface['id']
+            rec['assigned_object'] = self._brief_iface(iface)
+            host = self._host_of(iface)
+            brief = {'id': rec['id'], 'address': address, 'family': family}
+            if primary:
+                host[f'primary_ip{family}'] = brief
+                # NetBox (PREFER_IPV4=False) prefers v6 for primary_ip.
+                if family == 6 or host['primary_ip'] is None:
+                    host['primary_ip'] = brief
+            if oob:
+                host['oob_ip'] = brief
+        self.ip_addresses.append(rec)
+        return rec
+
+    def add_prefix(self, prefix, description=''):
+        self.prefixes.append({
+            'id': self._id(), 'prefix': prefix, 'description': description})
+
+    def _brief_iface(self, iface):
+        kind = iface['_kind']
+        return {'id': iface['id'], 'name': iface['name'], kind: iface[kind]}
+
+    def _host_of(self, iface):
+        kind = iface['_kind']
+        hosts = self.devices if kind == 'device' else self.vms
+        return next(h for h in hosts if h['id'] == iface[kind]['id'])
+
+    # ------------------------------------------------------------------
+    # Answering
+    # ------------------------------------------------------------------
+
+    def get(self, url, params=None, **kwargs):
+        assert url.startswith(API_URL), url
+        path = url[len(API_URL):]
+        params = list(params or ())
+        self.calls.append((path, params))
+        handler = {
+            '/dcim/devices/': self._get_hosts,
+            '/virtualization/virtual-machines/': self._get_hosts,
+            '/dcim/interfaces/': self._get_interfaces,
+            '/virtualization/interfaces/': self._get_interfaces,
+            '/dcim/mac-addresses/': self._get_macs,
+            '/ipam/ip-addresses/': self._get_ips,
+            '/ipam/prefixes/': self._get_prefixes,
+        }[path]
+        results = handler(path, params)
+        results = [
+            {k: v for k, v in res.items() if not k.startswith('_')}
+            for res in results]
+        return FakeResponse({
+            'count': len(results), 'next': None, 'previous': None,
+            'results': results})
+
+    def calls_to(self, path):
+        return [params for pth, params in self.calls if pth == path]
+
+    @staticmethod
+    def _multi(params, key):
+        return [v for k, v in params if k == key]
+
+    @staticmethod
+    def _value(field):
+        if isinstance(field, dict):
+            return field.get('value', field.get('slug', field.get('name')))
+        return field
+
+    def _match_common(self, rec, params, skip=()):
+        for key, value in params:
+            if key in ('limit', 'brief', 'exclude') or key in skip:
+                continue
+            value = str(value)
+            if key == 'id':
+                if str(rec['id']) not in map(
+                        str, self._multi(params, 'id')):
+                    return False
+                continue
+            if key.startswith('cf_'):
+                field, lookup = key[3:], ''
+                actual = rec['custom_fields'].get(field)
+            else:
+                field, _, lookup = key.partition('__')
+                if field not in rec:
+                    raise AssertionError(f'unknown filter {key!r}')
+                actual = self._value(rec[field])
+            actual = '' if actual is None else str(actual)
+            if lookup == '' and actual.lower() != value.lower():
+                return False
+            if lookup == 'isw' and not actual.lower().startswith(
+                    value.lower()):
+                return False
+            if lookup == 'ic' and value.lower() not in actual.lower():
+                return False
+            if lookup == 'nie' and actual.lower() == value.lower():
+                return False
+        return True
+
+    def _get_hosts(self, path, params):
+        hosts = self.devices if path == '/dcim/devices/' else self.vms
+        return [h for h in hosts if self._match_common(h, params)]
+
+    def _get_interfaces(self, path, params):
+        kind = 'device' if path.startswith('/dcim/') else 'virtual_machine'
+        ifaces = [i for i in self.interfaces if i['_kind'] == kind]
+        ids = [int(v) for v in self._multi(params, f'{kind}_id')]
+        if ids:
+            ifaces = [i for i in ifaces if i[kind]['id'] in ids]
+        return [
+            i for i in ifaces
+            if self._match_common(i, params, skip=(f'{kind}_id',))]
+
+    def _get_macs(self, path, params):
+        macs = self.mac_addresses
+        for key in ('interface_id', 'vminterface_id'):
+            ids = [int(v) for v in self._multi(params, key)]
+            if ids:
+                object_type = (
+                    'dcim.interface' if key == 'interface_id'
+                    else 'virtualization.vminterface')
+                macs = [
+                    m for m in macs
+                    if m['assigned_object_type'] == object_type and
+                    m['assigned_object_id'] in ids]
+        return [
+            m for m in macs if self._match_common(
+                m, params, skip=('interface_id', 'vminterface_id'))]
+
+    def _get_ips(self, path, params):
+        ips = self.ip_addresses
+        for key, kind in (
+                ('device_id', 'device'),
+                ('virtual_machine_id', 'virtual_machine')):
+            ids = [int(v) for v in self._multi(params, key)]
+            if ids:
+                ips = [
+                    ip for ip in ips if ip['assigned_object'] and
+                    kind in ip['assigned_object'] and
+                    ip['assigned_object'][kind]['id'] in ids]
+        for key, object_type in (
+                ('interface_id', 'dcim.interface'),
+                ('vminterface_id', 'virtualization.vminterface')):
+            ids = [int(v) for v in self._multi(params, key)]
+            if ids:
+                ips = [
+                    ip for ip in ips
+                    if ip['assigned_object_type'] == object_type and
+                    ip['assigned_object_id'] in ids]
+        for key, value in params:
+            if key == 'address':
+                ips = [
+                    ip for ip in ips
+                    if ip_interface(ip['address']).ip == ip_address(value)]
+            elif key == 'parent':
+                net = ip_network(value)
+                ips = [
+                    ip for ip in ips
+                    if ip_interface(ip['address']).version == net.version and
+                    ip_interface(ip['address']).ip in net]
+            elif key == 'family':
+                ips = [
+                    ip for ip in ips if ip['family']['value'] == int(value)]
+        return ips
+
+    def _get_prefixes(self, path, params):
+        prefixes = self.prefixes
+        for key, value in params:
+            net = ip_network(value)
+            if key == 'contains':
+                prefixes = [
+                    p for p in prefixes
+                    if ip_network(p['prefix']).version == net.version and
+                    net.subnet_of(ip_network(p['prefix']))]
+            elif key == 'within':
+                prefixes = [
+                    p for p in prefixes
+                    if ip_network(p['prefix']).version == net.version and
+                    ip_network(p['prefix']) != net and
+                    ip_network(p['prefix']).subnet_of(net)]
+        return prefixes
+
+
+def make_example_netbox():
+    nb = FakeNetbox()
+
+    walter = nb.add_host('walter.internal.lan', serial='W1')
+    eth0 = nb.add_interface(walter, 'eth0', mac='00:25:90:aa:bb:01')
+    nb.add_interface(walter, 'eth1', mac='00:25:90:aa:bb:02')
+    bmc = nb.add_interface(
+        walter, 'BMC', mac='3c:ec:ef:12:34:56', mgmt_only=True)
+    nb.add_ip('10.32.1.5/24', eth0, primary=True)
+    nb.add_ip('10.88.0.17/24', bmc, status='dhcp', oob=True)
+
+    pve1 = nb.add_host('pve1', status='offline', serial='P1')
+    eno1 = nb.add_interface(pve1, 'eno1', mac='ac:1f:6b:00:00:01')
+    nb.add_interface(pve1, 'ipmi', mac='ac:1f:6b:00:00:99', mgmt_only=True)
+    nb.add_ip('10.32.1.7/24', eno1, primary=True, dns_name='pve1.lan')
+
+    vm = nb.add_host('walter.example.com', kind='virtual_machine')
+    vmeth = nb.add_interface(vm, 'eth0', mac='52:54:00:00:00:01')
+    nb.add_ip('123.123.123.123/24', vmeth, primary=True)
+    nb.add_ip('2001:db8::5/64', vmeth, primary=True)
+
+    nb.add_ip('10.32.1.99/24', dns_name='printer.lan', description='printer')
+
+    nb.add_prefix('10.32.0.0/22', 'ROOT')
+    nb.add_prefix('10.32.1.0/24', 'container /24')
+    return nb
+
+
+class NbdigTestCase(TestCase):
+    def setUp(self):
+        super().setUp()
+        tmpdir = TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.tmpdir = Path(tmpdir.name)
+
+        # Never read the user's real config.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ['XDG_CONFIG_HOME'] = str(self.tmpdir / 'xdg')
+        patcher = mock.patch.object(
+            nbdig, 'CONF_FILE', str(self.tmpdir / 'xdg' / 'nbdig.ini'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.ini = self.write_ini('nbdig.ini', {'netbox.invalid': API_URL})
+
+        self.fake = make_example_netbox()
+        patcher = mock.patch.object(
+            nbdig.ThinNetboxWrapper, '_get',
+            side_effect=(lambda url, **kw: self.fake.get(url, **kw)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_ini(self, name, sections):
+        path = self.tmpdir / name
+        with open(path, 'w') as fp:
+            for section, api_url in sections.items():
+                fp.write(
+                    f'[{section}]\napi_url = {api_url}\n'
+                    f'api_token = token-{section}\n\n')
+        return path
+
+    def nbdig(self, *args, config=True):
+        "Run nbdig main(), return (exitcode, stdout, stderr)."
+        argv = ['nbdig']
+        if config:
+            argv.extend(['-c', str(self.ini)])
+        argv.extend(args)
+        out, err = StringIO(), StringIO()
+        code = 0
+        with mock.patch('sys.argv', argv), \
+                redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(nbdig, 'stderr', err), \
+                warnings.catch_warnings():
+            warnings.simplefilter('always')
+            try:
+                nbdig.main()
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def assertOutput(self, args, expected, code=0):
+        got_code, out, err = self.nbdig(*args)
+        self.assertEqual((got_code, out), (code, expected), err)
+        return err
+
+
+class ForwardLookupTest(NbdigTestCase):
+    def test_exact_match_prints_primary_ip(self):
+        self.assertOutput(['walter.internal.lan'], '10.32.1.5\n')
+
+    def test_prefix_match_lists_hosts(self):
+        self.assertOutput(['walter'], (
+            'walter.example.com              2001:db8::5\n'
+            'walter.internal.lan             10.32.1.5\n'))
+
+    def test_glob(self):
+        self.assertOutput(['*.internal.*'], '10.32.1.5\n')
+
+    def test_property_filter_and_show(self):
+        self.assertOutput(['-p', 'status=offline', '-p', 'serial', 'p'], (
+            'pve1                            10.32.1.7        '
+            '{status=offline serial=P1}\n'))
+
+    def test_not_found(self):
+        code, out, err = self.nbdig('nonexistent')
+        self.assertEqual((code, out, err), (0, '', 'not found\n'))
+
+
+class InterfaceLookupTest(NbdigTestCase):
+    def test_iface_short(self):
+        self.assertOutput(['-i', 'BMC', 'walter.internal.lan'], '10.88.0.17\n')
+
+    def test_iface_substring(self):
+        self.assertOutput(['-i', 'eth', 'walter'], (
+            '10.32.1.5\n'
+            '2001:db8::5\n'
+            '123.123.123.123\n'))
+
+    def test_iface_verbose(self):
+        self.assertOutput(['-v', '-i', 'eth', 'walter'], (
+            'walter.example.com             [2001:db8::5]'
+            '                             eth0             -\n'
+            'walter.example.com              123.123.123.123  '
+            'eth0             -\n'
+            'walter.internal.lan            [10.32.1.5]       '
+            'eth0             -\n'))
+
+
+class ReverseLookupTest(NbdigTestCase):
+    def test_ip(self):
+        self.assertOutput(['-x', '10.32.1.5'], 'walter.internal.lan\n')
+
+    def test_unassigned_ip(self):
+        self.assertOutput(['-x', '10.32.1.99'], 'printer.lan\n')
+
+    def test_net(self):
+        self.assertOutput(['-x', '10.32.1.0/24'], (
+            'printer.lan\n'
+            'pve1\n'
+            'walter.internal.lan\n'))
+
+    def test_net_verbose(self):
+        self.assertOutput(['-v', '-x', '10.32.1.0/24'], (
+            'walter.internal.lan             10.32.1.5        '
+            'eth0             -\n'
+            'pve1                            10.32.1.7        '
+            'eno1             -                "pve1.lan"\n'
+            'printer.lan                     10.32.1.99       '
+            '-                -                "printer"\n'))
+
+    def test_with_property(self):
+        self.assertOutput(['-x', '10.32.1.0/24', '-p', 'status'], (
+            'walter.internal.lan             10.32.1.5        '
+            '{status=active}\n'
+            'pve1                            10.32.1.7        '
+            '{status=offline}\n'
+            # Unowned addresses have no properties to show.
+            'printer.lan                     10.32.1.99\n'))
+
+    def test_tree(self):
+        self.assertOutput(['-t', '-x', '10.32.1.0/24'], (
+            '10.32.0.0/22                    ROOT\n'
+            '  10.32.1.0/24                  container /24\n'))
+
+
+class ConfigTest(NbdigTestCase):
+    def test_default_config_location(self):
+        (self.tmpdir / 'xdg').mkdir()
+        self.write_ini('xdg/nbdig.ini', {'netbox.invalid': API_URL})
+        code, out, err = self.nbdig('walter.internal.lan', config=False)
+        self.assertEqual((code, out), (0, '10.32.1.5\n'), err)
