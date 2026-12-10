@@ -31,6 +31,9 @@
 # Each section is a context. With more than one, select one using
 # -C/--context NAME.
 #
+# If there is no nbdig.ini, the ~/.config/nbtools.ini of nblint/nbsync
+# (github.com/ossobv/nbtools) is used: it has the same layout.
+#
 from argparse import ArgumentParser
 from collections import namedtuple
 from configparser import ConfigParser, MissingSectionHeaderError
@@ -47,6 +50,8 @@ import warnings
 
 
 CONF_FILE = f'{environ.get("XDG_CONFIG_HOME", "~/.config")}/nbdig.ini'
+NBTOOLS_CONF_FILE = (  # fallback, from ossobv/nbtools
+    f'{environ.get("XDG_CONFIG_HOME", "~/.config")}/nbtools.ini')
 USER_AGENT = 'nbdig/1.64 vcutil/1.64'  # vcutil based version
 
 
@@ -134,7 +139,11 @@ def is_known_family(interface):
 class Config(namedtuple('Config', 'api_url api_token')):
     @classmethod
     def from_defaults(cls, context=None):
-        return cls.from_ini(path.expanduser(CONF_FILE), context)
+        filename = path.expanduser(CONF_FILE)
+        fallback = path.expanduser(NBTOOLS_CONF_FILE)
+        if not path.exists(filename) and path.exists(fallback):
+            filename = fallback
+        return cls.from_ini(filename, context)
 
     @classmethod
     def from_ini(cls, filename, context=None):
@@ -852,7 +861,9 @@ def main():
     parser = ArgumentParser(prog='nbdig', description='(zab)dig for netbox')
     parser.add_argument(
         '-c', '--config', metavar='INIFILE',
-        help=f'configuration INI location (default: {CONF_FILE})')
+        help=(
+            f'configuration INI location (default: {CONF_FILE}, '
+            f'or else {NBTOOLS_CONF_FILE})'))
     parser.add_argument(
         '-C', '--context', metavar='NAME',
         help=(

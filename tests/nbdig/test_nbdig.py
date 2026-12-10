@@ -346,10 +346,13 @@ class NbdigTestCase(TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ['XDG_CONFIG_HOME'] = str(self.tmpdir / 'xdg')
-        patcher = mock.patch.object(
-            nbdig, 'CONF_FILE', str(self.tmpdir / 'xdg' / 'nbdig.ini'))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, filename in (
+                ('CONF_FILE', 'xdg/nbdig.ini'),
+                ('NBTOOLS_CONF_FILE', 'home/.config/nbtools.ini')):
+            patcher = mock.patch.object(
+                nbdig, name, str(self.tmpdir / filename))
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
         self.ini = self.write_ini('nbdig.ini', {'netbox.invalid': API_URL})
 
@@ -510,3 +513,19 @@ class ConfigTest(NbdigTestCase):
         self.assertIn(
             "context 'nope' not found in " + str(self.ini) +
             ', choose from: netbox.invalid', err)
+
+    def test_nbtools_config_fallback(self):
+        (self.tmpdir / 'home/.config').mkdir(parents=True)
+        self.write_ini(
+            'home/.config/nbtools.ini', {'netbox.invalid': API_URL})
+        code, out, err = self.nbdig('walter.internal.lan', config=False)
+        self.assertEqual((code, out), (0, '10.32.1.5\n'), err)
+
+    def test_nbdig_config_wins_over_nbtools_config(self):
+        (self.tmpdir / 'home/.config').mkdir(parents=True)
+        (self.tmpdir / 'xdg').mkdir()
+        self.write_ini(
+            'home/.config/nbtools.ini', {'nbtools': 'https://x.invalid/api'})
+        self.write_ini('xdg/nbdig.ini', {'netbox.invalid': API_URL})
+        code, out, err = self.nbdig('walter.internal.lan', config=False)
+        self.assertEqual((code, out), (0, '10.32.1.5\n'), err)
