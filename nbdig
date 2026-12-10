@@ -29,7 +29,11 @@
 #     api_token = 0123456789abcdef0123456789abcdef01234567
 #
 # Each section is a context. With more than one, select one using
-# -C/--context NAME.
+# -C/--context NAME, or add a [default] context that is used when there
+# is no -C. That [default] can also refer to another context:
+#
+#     [default]
+#     context = netbox.example.com
 #
 # If there is no nbdig.ini, the ~/.config/nbtools.ini of nblint/nbsync
 # (github.com/ossobv/nbtools) is used: it has the same layout.
@@ -137,6 +141,12 @@ def is_known_family(interface):
 
 
 class Config(namedtuple('Config', 'api_url api_token')):
+    # configparser treats [DEFAULT] as a section with defaults for all other
+    # sections. We don't want that: [DEFAULT]/[default] is a context like
+    # any other. So, use a section name that cannot exist for that instead.
+    NO_DEFAULT_SECTION = '\0'
+    DEFAULT_CONTEXT = 'default'
+
     @classmethod
     def from_defaults(cls, context=None):
         filename = path.expanduser(CONF_FILE)
@@ -149,7 +159,8 @@ class Config(namedtuple('Config', 'api_url api_token')):
     def from_ini(cls, filename, context=None):
         ini = ConfigParser(
             delimiters=('=',), allow_no_value=True,
-            inline_comment_prefixes=('#', ';'))
+            inline_comment_prefixes=('#', ';'),
+            default_section=cls.NO_DEFAULT_SECTION)
         try:
             if not ini.read(filename):
                 raise StartupError(f'cannot read {filename}')
@@ -157,6 +168,30 @@ class Config(namedtuple('Config', 'api_url api_token')):
             raise StartupError(f'{e} in {filename}') from e
         the_section = cls._pick_section(ini.sections(), context, filename)
         data = dict(ini.items(the_section))
+
+        # A [default] may refer to another context (one level only).
+        if 'context' in data:
+            if the_section.lower() != cls.DEFAULT_CONTEXT:
+                raise StartupError(
+                    f'only [default] can refer to another context, '
+                    f'not [{the_section}] in {filename}')
+            if 'api_url' in data or 'api_token' in data:
+                raise StartupError(
+                    f'[{the_section}] in {filename} has both a context and '
+                    f'api_url/api_token: choose either')
+            referrer, the_section = the_section, data['context']
+            if the_section not in ini.sections() or (
+                    the_section.lower() == cls.DEFAULT_CONTEXT):
+                raise StartupError(
+                    f'context {the_section!r} (from [{referrer}]) not found '
+                    f'in {filename}, choose from: '
+                    f'{", ".join(cls._non_defaults(ini.sections()))}')
+            data = dict(ini.items(the_section))
+            if 'context' in data:
+                raise StartupError(
+                    f'context [{the_section}] (from [{referrer}]) refers to '
+                    f'another context in {filename}: only one level allowed')
+
         try:
             # api_url, with "/api": "https://netbox.example.com/api"
             return cls(api_url=data['api_url'], api_token=data['api_token'])
@@ -165,24 +200,45 @@ class Config(namedtuple('Config', 'api_url api_token')):
                 f'api_url or api_token not found in [{the_section}] '
                 f'in {filename}') from e
 
-    @staticmethod
-    def _pick_section(sections, context, filename):
+    @classmethod
+    def _non_defaults(cls, sections):
+        return [s for s in sections if s.lower() != cls.DEFAULT_CONTEXT]
+
+    @classmethod
+    def _pick_section(cls, sections, context, filename):
         """
-        The section named by context, or the only one if there is no context
+        The section named by context; without context the only one, or else
+        the [default] one
+
+        Without a [default], several contexts are refused (like nbtools
+        does), so leaving out [default] is the way to always require -C.
         """
         if not sections:
             raise StartupError(f'no context sections in {filename}')
-        if context is not None:
-            if context not in sections:
-                raise StartupError(
-                    f'context {context!r} not found in {filename}, '
-                    f'choose from: {", ".join(sections)}')
-            return context
-        if len(sections) != 1:
+
+        defaults = [
+            s for s in sections if s.lower() == cls.DEFAULT_CONTEXT]
+        if len(defaults) > 1:
             raise StartupError(
-                f'several contexts in {filename}, pick one with --context: '
-                f'{", ".join(sections)}')
-        return sections[0]
+                f'several default contexts in {filename}: '
+                f'{", ".join(defaults)}')
+
+        if context is not None:
+            if context in sections:
+                return context
+            if context.lower() == cls.DEFAULT_CONTEXT and defaults:
+                return defaults[0]
+            raise StartupError(
+                f'context {context!r} not found in {filename}, '
+                f'choose from: {", ".join(sections)}')
+
+        if len(sections) == 1:
+            return sections[0]
+        if defaults:
+            return defaults[0]
+        raise StartupError(
+            f'several contexts in {filename}, pick one with --context '
+            f'(or add a [default]): {", ".join(sections)}')
 
 
 class IpAddress(namedtuple('IpAddress', 'address name iface vrf is_primary')):

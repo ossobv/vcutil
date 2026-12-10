@@ -363,6 +363,12 @@ class NbdigTestCase(TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def write_raw_ini(self, name, text):
+        path = self.tmpdir / name
+        with open(path, 'w') as fp:
+            fp.write(text)
+        return path
+
     def write_ini(self, name, sections):
         path = self.tmpdir / name
         with open(path, 'w') as fp:
@@ -496,7 +502,7 @@ class ConfigTest(NbdigTestCase):
         self.assertEqual(code, 2)
         self.assertIn(
             'several contexts in ' + str(self.ini) + ', pick one with '
-            '--context: other, netbox.invalid', err)
+            '--context (or add a [default]): other, netbox.invalid', err)
 
     def test_context_picks_section(self):
         self.ini = self.write_ini('two.ini', {
@@ -529,3 +535,104 @@ class ConfigTest(NbdigTestCase):
         self.write_ini('xdg/nbdig.ini', {'netbox.invalid': API_URL})
         code, out, err = self.nbdig('walter.internal.lan', config=False)
         self.assertEqual((code, out), (0, '10.32.1.5\n'), err)
+
+
+class DefaultContextTest(NbdigTestCase):
+    OTHER = (
+        '[other]\n'
+        'api_url = https://other.invalid/api\n'
+        'api_token = other-token\n'
+        '\n')
+    NETBOX = (
+        '[netbox.invalid]\n'
+        f'api_url = {API_URL}\n'
+        'api_token = token\n'
+        '\n')
+
+    def config(self, context=None):
+        return nbdig.Config.from_ini(str(self.ini), context)
+
+    def test_default_section_is_used(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + (
+            '[default]\n'
+            f'api_url = {API_URL}\n'
+            'api_token = token\n'))
+        self.assertOutput(['walter.internal.lan'], '10.32.1.5\n')
+        self.assertEqual(self.config().api_token, 'token')
+        self.assertEqual(self.config(context='other').api_token, 'other-token')
+        self.assertEqual(self.config(context='default').api_token, 'token')
+
+    def test_uppercase_default_is_a_normal_context(self):
+        # Not configparser's [DEFAULT]: its keys do not leak elsewhere.
+        self.ini = self.write_raw_ini('d.ini', (
+            '[DEFAULT]\n'
+            f'api_url = {API_URL}\n'
+            'api_token = token\n'
+            '\n'
+            '[other]\n'
+            'api_url = https://other.invalid/api\n'))
+        self.assertEqual(self.config().api_token, 'token')
+        self.assertEqual(self.config(context='default').api_token, 'token')
+        with self.assertRaisesRegex(
+                nbdig.StartupError, r'api_token not found in \[other\]'):
+            self.config(context='other')
+
+    def test_default_refers_to_other_context(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + self.NETBOX + (
+            '[default]\n'
+            'context = netbox.invalid\n'))
+        self.assertOutput(['walter.internal.lan'], '10.32.1.5\n')
+        self.assertEqual(self.config().api_token, 'token')
+        self.assertEqual(self.config(context='default').api_token, 'token')
+        self.assertEqual(self.config(context='other').api_token, 'other-token')
+
+    def test_default_refers_to_unknown_context(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + (
+            '[default]\n'
+            'context = nope\n'))
+        with self.assertRaisesRegex(
+                nbdig.StartupError,
+                r"context 'nope' \(from \[default\]\) not found in .*"
+                r'choose from: other$'):
+            self.config()
+
+    def test_default_refers_to_itself(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + (
+            '[default]\n'
+            'context = default\n'))
+        with self.assertRaisesRegex(nbdig.StartupError, 'not found'):
+            self.config()
+
+    def test_only_one_level(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + (
+            '[default]\n'
+            'context = other\n'
+            '\n'
+            '[other2]\n'
+            'context = other\n'))
+        with self.assertRaisesRegex(
+                nbdig.StartupError, r'only \[default\] can refer'):
+            self.config(context='other2')
+
+    def test_context_and_api_url_conflict(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + (
+            '[default]\n'
+            'context = other\n'
+            f'api_url = {API_URL}\n'))
+        with self.assertRaisesRegex(nbdig.StartupError, 'choose either'):
+            self.config()
+
+    def test_without_default_several_contexts_are_refused(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + self.NETBOX)
+        code, out, err = self.nbdig('walter.internal.lan')
+        self.assertEqual(code, 2)
+        self.assertIn(
+            'pick one with --context (or add a [default]): '
+            'other, netbox.invalid', err)
+
+    def test_two_defaults_are_refused(self):
+        self.ini = self.write_raw_ini('d.ini', self.OTHER + (
+            '[default]\ncontext = other\n\n[DEFAULT]\ncontext = other\n'))
+        with self.assertRaisesRegex(
+                nbdig.StartupError, 'several default contexts'):
+            self.config()
