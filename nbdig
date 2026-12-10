@@ -829,6 +829,18 @@ def show_name_addr_iface_vrf(hosts, interface_match=None):
                     f'{ip.safevrf!s:15}  {extra}'.rstrip())
 
 
+def shows_properties(load_properties):
+    """
+    True if any -p asks to show a property (-p status), as opposed to only
+    filtering on one (-p status=offline)
+
+    Filters only narrow the results. Showing a property switches the short
+    output (bare addresses or names) to a "name addresses {properties}"
+    listing, as bare output has no place for them.
+    """
+    return any('=' not in prop for prop in (load_properties or ()))
+
+
 def do_interface_lookup(
         nb, hostfragment, interface_match, load_properties, verbose=False):
 
@@ -858,7 +870,7 @@ def do_forward_lookup(nb, hostfragment, load_properties, verbose=False):
         print('not found', file=stderr)
         return
 
-    if not (len(hosts) == 1 and (
+    if shows_properties(load_properties) or not (len(hosts) == 1 and (
             # exact match?
             hostfragment == hosts[0].name or
             # intentional * for exact match?
@@ -893,7 +905,7 @@ def do_reverse_lookup(
     if verbose:
         assert hosts and not networks
         show_name_addr_iface_vrf(hosts)
-    elif hosts and load_properties:
+    elif hosts and shows_properties(load_properties):
         show_name_addr_extra(hosts)
     elif hosts:
         assert not networks

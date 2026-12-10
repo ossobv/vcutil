@@ -415,6 +415,18 @@ class ForwardLookupTest(NbdigTestCase):
     def test_glob(self):
         self.assertOutput(['*.internal.*'], '10.32.1.5\n')
 
+    def test_exact_match_with_filter_property_stays_short(self):
+        self.assertOutput(
+            ['-p', 'status=active', 'walter.internal.lan'], '10.32.1.5\n')
+        code, out, err = self.nbdig(
+            '-p', 'status=offline', 'walter.internal.lan')
+        self.assertEqual((code, out, err), (0, '', 'not found\n'))
+
+    def test_exact_match_with_show_property_lists(self):
+        self.assertOutput(['-p', 'status', 'walter.internal.lan'], (
+            'walter.internal.lan             10.32.1.5        '
+            '{status=active}\n'))
+
     def test_property_filter_and_show(self):
         self.assertOutput(['-p', 'status=offline', '-p', 'serial', 'p'], (
             'pve1                            10.32.1.7        '
@@ -483,6 +495,10 @@ class ReverseLookupTest(NbdigTestCase):
             '{status=offline}\n'
             # Unowned addresses have no properties to show.
             'printer.lan                     10.32.1.99\n'))
+
+    def test_with_filter_property_stays_short(self):
+        self.assertOutput(
+            ['-x', '10.32.1.0/24', '-p', 'status=offline'], 'pve1\n')
 
     def test_tree(self):
         self.assertOutput(['-t', '-x', '10.32.1.0/24'], (
