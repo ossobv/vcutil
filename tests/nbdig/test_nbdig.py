@@ -455,6 +455,22 @@ class InterfaceLookupTest(NbdigTestCase):
         self.assertOutput(['-i', 'bmc', 'walter.internal.lan'], '10.88.0.17\n')
         self.assertOutput(['-i', 'ETH', 'walter.internal.lan'], '10.32.1.5\n')
 
+    def test_iface_with_filter_property_stays_short(self):
+        self.assertOutput(
+            ['-i', 'eno', '-p', 'status=offline', 'p'], '10.32.1.7\n')
+
+    def test_iface_with_show_property_lists(self):
+        self.assertOutput(['-i', 'eth', '-p', 'status', 'walter'], (
+            'walter.example.com              2001:db8::5 123.123.123.123  '
+            '{status=active}\n'
+            'walter.internal.lan             10.32.1.5        '
+            '{status=active}\n'))
+
+    def test_iface_with_show_property_verbose(self):
+        self.assertOutput(['-v', '-i', 'eno', '-p', 'serial', 'pve1'], (
+            'pve1                           [10.32.1.7]       '
+            'eno1             -                {serial=P1}\n'))
+
     def test_iface_verbose(self):
         self.assertOutput(['-v', '-i', 'eth', 'walter'], (
             'walter.example.com             [2001:db8::5]'

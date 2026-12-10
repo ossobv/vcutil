@@ -789,6 +789,22 @@ def show_ipaddresses(hosts, interface_match=None):
         print('\n'.join(ip_addresses))
 
 
+def only_matching_interfaces(hosts, interface_match):
+    """
+    Keep only the IPs on matching interfaces, and the hosts with any
+    """
+    ret = []
+    for host in hosts:
+        ip_addresses = sorted([
+            ip for ip in host.ip_addresses
+            if iface_matches(interface_match, ip.iface)], key=(lambda x: (
+                not x.is_primary, x.address.__class__.__name__,
+                x.address, x.vrf or '', x.iface)))
+        if ip_addresses:
+            ret.append(host._replace(ip_addresses=ip_addresses))
+    return ret
+
+
 def show_name_addr_extra(hosts):
     for host in hosts:
         addr = ' '.join(str(ip.address) for ip in host.ip_addresses) or '-'
@@ -844,20 +860,17 @@ def shows_properties(load_properties):
 def do_interface_lookup(
         nb, hostfragment, interface_match, load_properties, verbose=False):
 
-    for prop in (load_properties or ()):
-        if '=' not in prop:
-            # Expected 'status=offline', but not 'status'.
-            raise NotImplementedError(
-                'not sure what to do with show-properties here')
-
     hosts = nb.find_hostname(
         hostfragment, load_interfaces=True, load_properties=load_properties)
     if not hosts:
         print('not found', file=stderr)
         return
 
+    # With -v, -p properties replace the dns_name/description column.
     if verbose:
         show_name_addr_iface_vrf(hosts, interface_match)
+    elif shows_properties(load_properties):
+        show_name_addr_extra(only_matching_interfaces(hosts, interface_match))
     else:
         show_ipaddresses(hosts, interface_match)
 
@@ -959,7 +972,8 @@ def main():
         help='interface lookup (case insensitive startswith match)')
     parser.add_argument(
         '-p', '--property', action='append', metavar='PROPERTY',
-        help=('extra properties to search/list for forward/reverse lookup; '
+        help=('extra properties to search/list for host/interface/reverse '
+              'lookups; '
               'e.g. status, or status=offline to filter directly; or '
               'a custom field cf_machine_id=^2 that starts with a 2'))
     parser.add_argument(
