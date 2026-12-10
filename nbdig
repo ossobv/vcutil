@@ -134,6 +134,15 @@ def user_str2net(s):
     return cidr
 
 
+def iface_matches(interface_match, iface):
+    """
+    True if no match is requested, or if iface starts with it (ignoring case)
+    """
+    if interface_match is None:
+        return True
+    return (iface or '').lower().startswith(interface_match.lower())
+
+
 def is_known_family(interface):
     return interface['family'] in (
         {'value': 4, 'label': 'IPv4'},
@@ -774,7 +783,7 @@ def show_ipaddresses(hosts, interface_match=None):
 
     ip_addresses = [
         str(ip.address) for ip in ip_addresses
-        if interface_match is None or interface_match in ip.iface]
+        if iface_matches(interface_match, ip.iface)]
 
     if ip_addresses:
         print('\n'.join(ip_addresses))
@@ -807,7 +816,7 @@ def show_name_addr_iface_vrf(hosts, interface_match=None):
             x.address, x.vrf, x.iface)))
 
         for ip in ip_addresses:
-            if interface_match is None or interface_match in ip.iface:
+            if iface_matches(interface_match, ip.iface):
                 addr_with_sp = rpadded_ip_optional_primary(ip)
 
                 if host_details:
@@ -934,7 +943,8 @@ def main():
             'the INI [section] to use; needed when the file has more '
             'than one'))
     parser.add_argument(
-        '-i', '--iface', metavar='IFACE', help='interface lookup')
+        '-i', '--iface', metavar='IFACE',
+        help='interface lookup (case insensitive startswith match)')
     parser.add_argument(
         '-p', '--property', action='append', metavar='PROPERTY',
         help=('extra properties to search/list for forward/reverse lookup; '

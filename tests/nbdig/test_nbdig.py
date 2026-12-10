@@ -429,11 +429,19 @@ class InterfaceLookupTest(NbdigTestCase):
     def test_iface_short(self):
         self.assertOutput(['-i', 'BMC', 'walter.internal.lan'], '10.88.0.17\n')
 
-    def test_iface_substring(self):
+    def test_iface_prefix(self):
         self.assertOutput(['-i', 'eth', 'walter'], (
             '10.32.1.5\n'
             '2001:db8::5\n'
             '123.123.123.123\n'))
+
+    def test_iface_is_not_a_substring_match(self):
+        code, out, err = self.nbdig('-i', 'th0', 'walter.internal.lan')
+        self.assertEqual((code, out, err), (0, '', ''))
+
+    def test_iface_ignores_case(self):
+        self.assertOutput(['-i', 'bmc', 'walter.internal.lan'], '10.88.0.17\n')
+        self.assertOutput(['-i', 'ETH', 'walter.internal.lan'], '10.32.1.5\n')
 
     def test_iface_verbose(self):
         self.assertOutput(['-v', '-i', 'eth', 'walter'], (
