@@ -16,6 +16,13 @@
 #     $ nbdig -x 10.32.1.5
 #     walter.internal.lan
 #
+#     $ nbdig -m 3c:ec:ef:12:34:56  # or 3CECEF123456, or 3cec.ef12.3456
+#     10.88.0.17
+#
+#     $ nbdig -m 3c:ec:ef:12 -v  # MACs starting with; e.g. same batch
+#     walter.internal.lan       3c:ec:ef:12:34:56  10.88.0.17   BMC  -
+#     walter2.internal.lan      3c:ec:ef:12:34:78  10.88.0.18   BMC  -
+#
 #     $ nbdig -x 10.32.1.0/24 -t
 #     10.32.0.0/22                    ROOT
 #       10.32.1.0/24                  container /24
@@ -132,6 +139,60 @@ def user_str2net(s):
     except ValueError as e:
         raise UserError(str(e)) from e
     return cidr
+
+
+HEXDIGITS = frozenset('0123456789abcdef')
+MAC_SEPARATORS_RE = re_compile(r'[:.-]')
+MAC_MIN_PARTIAL = 6  # hex digits; at least the vendor part (OUI)
+
+
+def data_str2mac(s):
+    """
+    'AA:BB:CC:DD:EE:FF' -> 'aa:bb:cc:dd:ee:ff'
+
+    This is supposed to be called with valid netbox-supplied data.
+    """
+    return s.lower()
+
+
+def user_str2mac(s):
+    """
+    '3C-EC-EF-12-34-56' -> ('3cecef123456', True)
+    '3c:ec:ef:12' -> ('3cecef12', False)
+
+    Accepts colon, dash, Cisco dot and bare hex notation, of a full MAC
+    address or the start of one. Returns the hex digits and whether it is a
+    complete MAC address. Raises UserError.
+    """
+    hexdigits = MAC_SEPARATORS_RE.sub('', s.strip()).lower()
+    if not hexdigits or not set(hexdigits).issubset(HEXDIGITS):
+        raise UserError(f'{s!r} does not look like a MAC address')
+    if len(hexdigits) > 12:
+        raise UserError(f'{s!r} is too long for a MAC address')
+    if len(hexdigits) < MAC_MIN_PARTIAL:
+        raise UserError(
+            f'{s!r} is too short: need at least {MAC_MIN_PARTIAL} '
+            f'hex digits of a MAC address')
+    return hexdigits, (len(hexdigits) == 12)
+
+
+def hex2mac(hexdigits):
+    """
+    '3cecef123456' -> '3c:ec:ef:12:34:56'
+    """
+    assert len(hexdigits) == 12, hexdigits
+    return ':'.join(hexdigits[i:i + 2] for i in range(0, 12, 2))
+
+
+def mac_prefix_pattern(hexdigits):
+    """
+    '3cecef1' -> '3c:ec:ef:1'
+
+    The start of a MAC address in colon notation, for a (server side)
+    starts-with search.
+    """
+    return ':'.join(
+        hexdigits[i:i + 2] for i in range(0, len(hexdigits), 2))
 
 
 def iface_matches(interface_match, iface):
@@ -281,12 +342,24 @@ class IpAddress(namedtuple('IpAddress', 'address name iface vrf is_primary')):
         return self.vrf or '-'
 
 
-class Host(namedtuple('Host', 'name ip_addresses details')):
+class Ether(namedtuple('Ether', 'mac iface ip_addresses')):
+    """
+    A MAC address, the interface it is on and the IPs on that interface
+    """
+    @property
+    def safeiface(self):
+        return IpAddress(
+            address=None, name=None, iface=self.iface, vrf=None).safeiface
+
+
+class Host(namedtuple('Host', 'name ip_addresses details ethers')):
     WS_RE = re_compile(r'\s+')
 
     def __new__(cls, *args, **kwargs):
         if 'details' not in kwargs:
             kwargs['details'] = None
+        if 'ethers' not in kwargs:
+            kwargs['ethers'] = ()
         return super().__new__(cls, *args, **kwargs)
 
     @property
@@ -322,6 +395,7 @@ class Network(namedtuple('Network', 'prefix description children')):
 class ThinNetboxWrapper:
     NB_DEVS = '/dcim/devices/'
     NB_IPADDR = '/ipam/ip-addresses/'
+    NB_MACS = '/dcim/mac-addresses/'  # NetBox 4.2+
     NB_PREFIX = '/ipam/prefixes/'
     NB_VMS = '/virtualization/virtual-machines/'
 
@@ -607,6 +681,109 @@ class ThinNetboxWrapper:
 
         return ids, ids_exact
 
+    def _get_paged(self, path, params):
+        ret = self._get_query(path, params)
+        while True:
+            pages = ret.json()
+            yield from pages['results']
+            if pages['next'] is None:
+                break
+            ret = self._get(pages['next'])
+
+    def find_mac_address(self, hexdigits, is_complete, load_properties=None):
+        """
+        Find a MAC address (or the start of one) and the interfaces with it
+
+        Returns a list of Host() records, one per MAC record (with one
+        Ether), sorted by MAC address. For the start of a MAC, that lists
+        e.g. a batch of machines in order.
+        """
+        if is_complete:
+            params = [('mac_address', hex2mac(hexdigits))]
+        else:
+            params = [('mac_address__isw', mac_prefix_pattern(hexdigits))]
+        params.append(('limit', 1000))
+
+        records = {}
+        for rec in self._get_paged(self.NB_MACS, params):
+            # Redo the match here; don't trust the server lookup.
+            mac = data_str2mac(rec['mac_address'])
+            if mac.replace(':', '').startswith(hexdigits):
+                records[rec['id']] = rec
+        records = [records[id_] for id_ in sorted(records)]
+
+        if is_complete and len(records) > 1:
+            warn(
+                f'{hex2mac(hexdigits)} is on {len(records)} interfaces '
+                f'(see: nblint duplicate-macs)')
+
+        owned_hosts = []
+        for rec, ether in self._mac_records_to_ethers(records):
+            assignment = rec.get('assigned_object')
+            if assignment is None:
+                owner, name = None, None
+            else:
+                kind = (
+                    'device' if 'device' in assignment
+                    else 'virtual_machine')
+                owner = (kind, assignment[kind]['id'])
+                name = assignment[kind]['name']
+            owned_hosts.append((owner, Host(
+                name=name, ip_addresses=list(ether.ip_addresses),
+                ethers=[ether])))
+
+        # Sort by MAC, and cope with Nones.
+        owned_hosts.sort(key=(lambda x: (
+            x[1].ethers[0].mac, x[1].name or '', x[1].ethers[0].iface or '')))
+
+        if not load_properties:
+            return [host for owner, host in owned_hosts]
+        return self._add_owner_properties(owned_hosts, load_properties)
+
+    def _mac_records_to_ethers(self, mac_records):
+        """
+        Yield (record, Ether) for each /dcim/mac-addresses/ record
+        """
+        ips_by_iface = self._find_ips_by_interface(mac_records)
+        for rec in mac_records:
+            assignment = rec.get('assigned_object')
+            iface = assignment['name'] if assignment else None
+            yield rec, Ether(
+                mac=data_str2mac(rec['mac_address']), iface=iface,
+                ip_addresses=ips_by_iface.get(
+                    (rec['assigned_object_type'], rec['assigned_object_id']),
+                    []))
+
+    def _find_ips_by_interface(self, mac_records):
+        """
+        Get the IPs of the interfaces the MAC records are assigned to
+
+        Returns {(assigned_object_type, interface_id): [IpAddress, ...]}.
+        """
+        ips_by_iface = {}
+        for object_type, lookup_key in (
+                ('dcim.interface', 'interface_id'),
+                ('virtualization.vminterface', 'vminterface_id')):
+            iface_ids = sorted(set(
+                rec['assigned_object_id'] for rec in mac_records
+                if rec['assigned_object_type'] == object_type))
+            for ids_chunk in id_chunks(iface_ids):
+                params = [(lookup_key, id_) for id_ in ids_chunk]
+                if self._family is not None:
+                    params.append(('family', self._family))
+                params.append(('limit', 1000))
+                for address in self._get_paged(self.NB_IPADDR, params):
+                    key = (object_type, address['assigned_object_id'])
+                    ips_by_iface.setdefault(key, []).append(IpAddress(
+                        address=data_netstr2ip(address['address']),
+                        name=(address['dns_name'] or address['description']),
+                        iface=address['assigned_object']['name'],
+                        vrf=(address.get('vrf') or {}).get('rd')))
+        for ips in ips_by_iface.values():
+            ips.sort(key=(lambda x: (
+                x.address.__class__.__name__, x.address, x.vrf or '')))
+        return ips_by_iface
+
     def find_ip_address(self, cidr, load_properties=None):
         if isinstance(cidr, IPv6Network):
             is_net = (cidr.prefixlen != 128)
@@ -845,6 +1022,71 @@ def show_name_addr_iface_vrf(hosts, interface_match=None):
                     f'{ip.safevrf!s:15}  {extra}'.rstrip())
 
 
+def show_name_mac_addr_iface_vrf(hosts, interface_match=None):
+    def rpadded_ip_optional_primary(ip):
+        if ip is None:
+            return ' - '.ljust(17)
+        addr = f'[{ip.address}]' if ip.is_primary else f' {ip.address} '
+        if isinstance(ip.address, IPv4Address):
+            return addr.ljust(17)  # SP+15+SP
+        return addr.ljust(41)  # SP+39+SP (very long though..)
+
+    for host in hosts:
+        host_name = host.safename
+        host_details = host.optdetails
+
+        for ether in host.ethers:
+            if not iface_matches(interface_match, ether.iface):
+                continue
+
+            # Sort. We want primary first.
+            ip_addresses = sorted(ether.ip_addresses, key=(lambda x: (
+                not x.is_primary, x.address.__class__.__name__,
+                x.address, x.vrf or '')))
+
+            for ip in (ip_addresses or [None]):
+                addr_with_sp = rpadded_ip_optional_primary(ip)
+                if host_details:
+                    extra = host_details
+                elif ip is not None:
+                    extra = ip.optname
+                else:
+                    extra = ''
+                vrf = ip.safevrf if ip is not None else '-'
+
+                print(
+                    f'{host_name!s:30} {ether.mac:17} {addr_with_sp} '
+                    f'{ether.safeiface!s:15}  {vrf!s:15}  {extra}'.rstrip())
+
+
+def do_mac_lookup(nb, mac, load_properties, verbose=False):
+    hexdigits, is_complete = user_str2mac(mac)
+    hosts = nb.find_mac_address(hexdigits, is_complete, load_properties)
+    if not hosts:
+        print('not found', file=stderr)
+        return
+
+    if verbose:
+        show_name_mac_addr_iface_vrf(hosts)
+        return
+
+    if shows_properties(load_properties):
+        show_name_addr_extra(hosts)
+        return
+
+    for host in hosts:
+        for ether in host.ethers:
+            if not ether.ip_addresses:
+                where = ':'.join(
+                    i for i in (host.name, ether.iface) if i) or 'unassigned'
+                print(f'{ether.mac} ({where}): no IP address', file=stderr)
+
+    # In MAC order (not IP order like show_ipaddresses).
+    ip_addresses = [str(ip.address) for h in hosts for ip in h.ip_addresses]
+    if ip_addresses:
+        print('\n'.join(ip_addresses))
+
+
 def shows_properties(load_properties):
     """
     True if any -p asks to show a property (-p status), as opposed to only
@@ -979,6 +1221,10 @@ def main():
     parser.add_argument(
         '-t', '--tree', action='store_true', help='show network tree for -x')
     parser.add_argument('-x', metavar='NET', help='reverse lookup (IP or net)')
+    parser.add_argument(
+        '-m', '--mac', metavar='MAC',
+        help=('MAC address lookup; also takes the start of a MAC (at '
+              'least the vendor part), to find e.g. a batch of machines'))
     parser.add_argument('-v', '--verbose', action='store_true', help='verbose')
     family = parser.add_mutually_exclusive_group()
     family.add_argument(
@@ -990,9 +1236,14 @@ def main():
     parser.add_argument('hostfragment', nargs='?')
 
     args = parser.parse_args()
-    if args.x is not None and args.hostfragment is not None:
-        parser.error("supply either 'hostfragment' or -x 'IP', not both")
-    elif args.x is args.hostfragment is None:
+    lookups = [
+        lookup for lookup, value in (
+            ("'hostfragment'", args.hostfragment), ("-x 'IP'", args.x),
+            ("-m 'MAC'", args.mac))
+        if value is not None]
+    if len(lookups) > 1:
+        parser.error(f"supply one of {', '.join(lookups)}, not several")
+    elif not lookups:
         parser.error("requires at least one argument")
     if args.x is not None and args.family is not None:
         parser.error("-4/-6 do not apply to -x: the address picks the family")
@@ -1019,6 +1270,8 @@ def main():
             do_reverse_lookup(
                 nb, args.x, args.property, tree=args.tree,
                 verbose=args.verbose)
+        elif args.mac is not None:
+            do_mac_lookup(nb, args.mac, args.property, verbose=args.verbose)
         else:
             raise NotImplementedError('cannot get here')
     except (NotImplementedError, UserError) as e:

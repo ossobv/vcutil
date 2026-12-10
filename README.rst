@@ -211,6 +211,13 @@ Admin API helpers
 
   *It does more, but this is the most common invocation.*
 
+  It also knows MAC addresses (NetBox 4.2+), which is useful for BMCs
+  that get their IP over DHCP (see ``nbsync set-interface-ip-by-mac`` in
+  `nbtools <https://github.com/ossobv/nbtools>`_)::
+
+    $ nbdig -m 3c:ec:ef:12:34:56  # or the start: -m 3c:ec:ef:12
+    10.88.0.17
+
   This is only useful if you're using *NetBox* as your source of truth.
 
 * ``zabdig`` - Like (DNS) dig, but uses the `Zabbix <https://www.zabbix.com/>`_

@@ -723,3 +723,156 @@ class FamilyTest(NbdigTestCase):
     def test_4_and_6_are_exclusive(self):
         code, out, err = self.nbdig('-4', '-6', 'walter')
         self.assertEqual(code, 2)
+
+
+class MacParseTest(TestCase):
+    def test_notations(self):
+        for notation in (
+                '3c:ec:ef:12:34:56', '3C-EC-EF-12-34-56', '3cec.ef12.3456',
+                '3CECEF123456', ' 3c:ec:ef:12:34:56 '):
+            self.assertEqual(
+                nbdig.user_str2mac(notation), ('3cecef123456', True),
+                notation)
+
+    def test_partial(self):
+        self.assertEqual(
+            nbdig.user_str2mac('3c:ec:ef:12'), ('3cecef12', False))
+        self.assertEqual(nbdig.user_str2mac('3cecef1'), ('3cecef1', False))
+
+    def test_bad(self):
+        for bad in (
+                '', 'zz:zz:zz', '3c:ec', '3c:ec:ef:12:34:56:78', '12:3g'):
+            with self.assertRaises(nbdig.UserError, msg=bad):
+                nbdig.user_str2mac(bad)
+
+    def test_prefix_pattern(self):
+        self.assertEqual(nbdig.mac_prefix_pattern('3cecef'), '3c:ec:ef')
+        self.assertEqual(nbdig.mac_prefix_pattern('3cecef1'), '3c:ec:ef:1')
+
+
+class MacLookupTest(NbdigTestCase):
+    def test_full_mac_prints_ip(self):
+        self.assertOutput(['-m', '3c:ec:ef:12:34:56'], '10.88.0.17\n')
+        self.assertEqual(
+            self.fake.calls_to('/dcim/mac-addresses/'),
+            [[('mac_address', '3c:ec:ef:12:34:56'), ('limit', 1000)]])
+
+    def test_other_notations(self):
+        self.assertOutput(['--mac', '3CECEF123456'], '10.88.0.17\n')
+        self.assertOutput(['-m', '3cec.ef12.3456'], '10.88.0.17\n')
+
+    def test_mac_prefix(self):
+        self.assertOutput(['-m', '3c:ec:ef:12'], '10.88.0.17\n')
+        self.assertOutput(['-m', '3CECEF1'], '10.88.0.17\n')
+        self.assertEqual(
+            self.fake.calls_to('/dcim/mac-addresses/')[-1],
+            [('mac_address__isw', '3c:ec:ef:1'), ('limit', 1000)])
+
+    def test_mac_prefix_is_sorted_by_mac(self):
+        pve1 = self.fake.devices[1]
+        for name, mac, ip in (
+                ('eno3', '3c:ec:ef:12:34:57', '10.88.0.1/24'),
+                ('eno2', '3c:ec:ef:12:34:55', '10.88.0.99/24')):
+            iface = self.fake.add_interface(pve1, name, mac=mac)
+            self.fake.add_ip(ip, iface)
+        self.assertOutput(['-m', '3c:ec:ef:12'], (
+            '10.88.0.99\n'
+            '10.88.0.17\n'
+            '10.88.0.1\n'))
+        self.assertOutput(['-v', '-m', '3c:ec:ef:12'], (
+            'pve1                           3c:ec:ef:12:34:55  10.88.0.99'
+            '       eno2             -\n'
+            'walter.internal.lan            3c:ec:ef:12:34:56  10.88.0.17'
+            '       BMC              -\n'
+            'pve1                           3c:ec:ef:12:34:57  10.88.0.1'
+            '        eno3             -\n'))
+
+    def test_mac_prefix_is_not_a_substring_search(self):
+        code, out, err = self.nbdig('-m', '12:34:56')
+        self.assertEqual((code, out, err), (0, '', 'not found\n'))
+
+    def test_mac_prefix_matches_several(self):
+        self.assertOutput(['-v', '-m', 'ac1f6b'], (
+            'pve1                           ac:1f:6b:00:00:01  10.32.1.7'
+            '        eno1             -                "pve1.lan"\n'
+            'pve1                           ac:1f:6b:00:00:99  -'
+            '                ipmi             -\n'))
+
+    def test_verbose(self):
+        self.assertOutput(['-v', '-m', '3c:ec:ef:12:34:56'], (
+            'walter.internal.lan            3c:ec:ef:12:34:56  10.88.0.17'
+            '       BMC              -\n'))
+
+    def test_vm_interface(self):
+        self.assertOutput(['-m', '52:54:00:00:00:01'], (
+            '123.123.123.123\n'
+            '2001:db8::5\n'))
+        self.assertIn(
+            ('vminterface_id', self.fake.interfaces[-1]['id']),
+            self.fake.calls_to('/ipam/ip-addresses/')[-1])
+
+    def test_family(self):
+        self.assertOutput(
+            ['-4', '-m', '52:54:00:00:00:01'], '123.123.123.123\n')
+        self.assertOutput(['-6', '-m', '52:54:00:00:00:01'], '2001:db8::5\n')
+
+    def test_mac_without_ip(self):
+        code, out, err = self.nbdig('-m', 'ac:1f:6b:00:00:99')
+        self.assertEqual((code, out), (0, ''))
+        self.assertEqual(err, 'ac:1f:6b:00:00:99 (pve1:ipmi): no IP address\n')
+
+    def test_unassigned_mac(self):
+        self.fake.mac_addresses.append({
+            'id': 999, 'mac_address': '02:00:00:00:00:01',
+            'assigned_object_type': None, 'assigned_object_id': None,
+            'assigned_object': None})
+        self.assertOutput(['-v', '-m', '02:00:00:00:00:01'], (
+            '-                              02:00:00:00:00:01  -'
+            '                -                -\n'))
+
+    def test_duplicate_mac_warns_and_lists_all(self):
+        pve1 = self.fake.devices[1]
+        dup = self.fake.add_interface(pve1, 'eno2', mac='3c:ec:ef:12:34:56')
+        self.fake.add_ip('10.88.0.18/24', dup)
+        # Same MAC: then sorted by host name (pve1 first).
+        err = self.assertOutput(['-m', '3c:ec:ef:12:34:56'], (
+            '10.88.0.18\n'
+            '10.88.0.17\n'))
+        self.assertIn('3c:ec:ef:12:34:56 is on 2 interfaces', err)
+
+    def test_with_property(self):
+        self.assertOutput(['-m', '3c:ec:ef:12:34:56', '-p', 'serial'], (
+            'walter.internal.lan             10.88.0.17       {serial=W1}\n'))
+
+    def test_with_property_verbose(self):
+        self.assertOutput(['-v', '-m', 'ac1f6b', '-p', 'status'], (
+            'pve1                           ac:1f:6b:00:00:01  10.32.1.7'
+            '        eno1             -                {status=offline}\n'
+            'pve1                           ac:1f:6b:00:00:99  -'
+            '                ipmi             -                '
+            '{status=offline}\n'))
+
+    def test_with_property_filter(self):
+        pve1 = self.fake.devices[1]
+        iface = self.fake.add_interface(pve1, 'eno2', mac='3c:ec:ef:12:34:57')
+        self.fake.add_ip('10.88.0.99/24', iface)
+        self.assertOutput(
+            ['-m', '3cecef', '-p', 'status=offline'], '10.88.0.99\n')
+        self.assertOutput(
+            ['-m', '3cecef', '-p', 'status=offline', '-p', 'serial'],
+            ('pve1                            10.88.0.99       '
+             '{status=offline serial=P1}\n'))
+
+    def test_not_found(self):
+        code, out, err = self.nbdig('-m', 'ff:ff:ff:ff')
+        self.assertEqual((code, out, err), (0, '', 'not found\n'))
+
+    def test_bad_mac(self):
+        code, out, err = self.nbdig('-m', 'zz:zz:zz')
+        self.assertEqual(code, 1)
+        self.assertIn('does not look like a MAC address', err)
+
+    def test_only_one_lookup(self):
+        code, out, err = self.nbdig('-m', '3cecef', 'walter')
+        self.assertEqual(code, 2)
+        self.assertIn("supply one of 'hostfragment', -m 'MAC'", err)
