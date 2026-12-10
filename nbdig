@@ -28,6 +28,9 @@
 #     api_url = https://netbox.example.com/api
 #     api_token = 0123456789abcdef0123456789abcdef01234567
 #
+# Each section is a context. With more than one, select one using
+# -C/--context NAME.
+#
 from argparse import ArgumentParser
 from collections import namedtuple
 from configparser import ConfigParser, MissingSectionHeaderError
@@ -130,27 +133,47 @@ def is_known_family(interface):
 
 class Config(namedtuple('Config', 'api_url api_token')):
     @classmethod
-    def from_defaults(cls):
-        return cls.from_ini(path.expanduser(CONF_FILE))
+    def from_defaults(cls, context=None):
+        return cls.from_ini(path.expanduser(CONF_FILE), context)
 
     @classmethod
-    def from_ini(cls, filename):
+    def from_ini(cls, filename, context=None):
         ini = ConfigParser(
             delimiters=('=',), allow_no_value=True,
             inline_comment_prefixes=('#', ';'))
         try:
-            ini.read(filename)
+            if not ini.read(filename):
+                raise StartupError(f'cannot read {filename}')
         except MissingSectionHeaderError as e:
-            raise StartupError(f'{e} in in {filename}') from e
-        assert len(ini.sections()) == 1, ini.sections()
-        the_section = ini.sections()[0]
+            raise StartupError(f'{e} in {filename}') from e
+        the_section = cls._pick_section(ini.sections(), context, filename)
         data = dict(ini.items(the_section))
         try:
             # api_url, with "/api": "https://netbox.example.com/api"
             return cls(api_url=data['api_url'], api_token=data['api_token'])
         except KeyError as e:
             raise StartupError(
-                f'api_url or api_token not found in {filename}') from e
+                f'api_url or api_token not found in [{the_section}] '
+                f'in {filename}') from e
+
+    @staticmethod
+    def _pick_section(sections, context, filename):
+        """
+        The section named by context, or the only one if there is no context
+        """
+        if not sections:
+            raise StartupError(f'no context sections in {filename}')
+        if context is not None:
+            if context not in sections:
+                raise StartupError(
+                    f'context {context!r} not found in {filename}, '
+                    f'choose from: {", ".join(sections)}')
+            return context
+        if len(sections) != 1:
+            raise StartupError(
+                f'several contexts in {filename}, pick one with --context: '
+                f'{", ".join(sections)}')
+        return sections[0]
 
 
 class IpAddress(namedtuple('IpAddress', 'address name iface vrf is_primary')):
@@ -831,6 +854,11 @@ def main():
         '-c', '--config', metavar='INIFILE',
         help=f'configuration INI location (default: {CONF_FILE})')
     parser.add_argument(
+        '-C', '--context', metavar='NAME',
+        help=(
+            'the INI [section] to use; needed when the file has more '
+            'than one'))
+    parser.add_argument(
         '-i', '--iface', metavar='IFACE', help='interface lookup')
     parser.add_argument(
         '-p', '--property', action='append', metavar='PROPERTY',
@@ -851,9 +879,9 @@ def main():
 
     try:
         if args.config is None:
-            config = Config.from_defaults()
+            config = Config.from_defaults(args.context)
         else:
-            config = Config.from_ini(args.config)
+            config = Config.from_ini(args.config, args.context)
     except StartupError as e:
         parser.error(str(e))
 

@@ -479,3 +479,34 @@ class ConfigTest(NbdigTestCase):
         self.write_ini('xdg/nbdig.ini', {'netbox.invalid': API_URL})
         code, out, err = self.nbdig('walter.internal.lan', config=False)
         self.assertEqual((code, out), (0, '10.32.1.5\n'), err)
+
+    def test_unreadable_config(self):
+        code, out, err = self.nbdig(
+            '-c', str(self.tmpdir / 'missing.ini'), 'walter', config=False)
+        self.assertEqual(code, 2)
+        self.assertIn('cannot read', err)
+
+    def test_several_contexts_need_choosing(self):
+        self.ini = self.write_ini('two.ini', {
+            'other': 'https://other.invalid/api', 'netbox.invalid': API_URL})
+        code, out, err = self.nbdig('walter.internal.lan')
+        self.assertEqual(code, 2)
+        self.assertIn(
+            'several contexts in ' + str(self.ini) + ', pick one with '
+            '--context: other, netbox.invalid', err)
+
+    def test_context_picks_section(self):
+        self.ini = self.write_ini('two.ini', {
+            'other': 'https://other.invalid/api', 'netbox.invalid': API_URL})
+        self.assertOutput(
+            ['-C', 'netbox.invalid', 'walter.internal.lan'], '10.32.1.5\n')
+        self.assertOutput(
+            ['--context', 'netbox.invalid', 'walter.internal.lan'],
+            '10.32.1.5\n')
+
+    def test_unknown_context(self):
+        code, out, err = self.nbdig('-C', 'nope', 'walter')
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "context 'nope' not found in " + str(self.ini) +
+            ', choose from: netbox.invalid', err)
