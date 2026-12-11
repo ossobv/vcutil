@@ -218,6 +218,8 @@ class FakeNetbox(object):
                 return False
             if lookup == 'ic' and value.lower() not in actual.lower():
                 return False
+            if lookup == 'ie' and value.lower() != actual.lower():
+                return False
             if lookup == 'nie' and actual.lower() == value.lower():
                 return False
         return True
@@ -986,3 +988,58 @@ class EtherTest(NbdigTestCase):
         code, out, err = self.nbdig('-e', '-t', '-x', '10.32.1.0/24')
         self.assertEqual(code, 2)
         self.assertIn('-e does not apply to -t', err)
+
+
+class BmcTest(NbdigTestCase):
+    def test_bmc_by_name(self):
+        self.assertOutput(['-b', 'walter.internal.lan'], '10.88.0.17\n')
+        self.assertIn(
+            ('name__ie', 'bmc'), self.fake.calls_to('/dcim/interfaces/')[-1])
+
+    def test_bmc_mgmt_only_without_ip(self):
+        self.assertOutput(['--bmc', '-e', 'pve1'], 'ac:1f:6b:00:00:99\n')
+
+    def test_bmc_holding_oob_ip(self):
+        sw1 = self.fake.add_host('sw1')
+        eth0 = self.fake.add_interface(sw1, 'eth0')
+        mgmt = self.fake.add_interface(sw1, 'mgmt', mac='0c:00:00:00:00:01')
+        self.fake.add_ip('192.0.2.1/24', eth0, primary=True)
+        self.fake.add_ip('10.88.0.2/24', mgmt, oob=True)
+        self.assertOutput(['-b', 'sw1'], '10.88.0.2\n')
+        self.assertOutput(['-b', '-e', 'sw1'], '0c:00:00:00:00:01\n')
+
+    def test_bmc_verbose(self):
+        self.assertOutput(['-b', '-v', '*'], (
+            'walter.internal.lan             10.88.0.17       BMC'
+            '              -\n'))
+        self.assertOutput(['-b', '-e', '-v', '*'], (
+            'pve1                           ac:1f:6b:00:00:99  -'
+            '                ipmi             -\n'
+            'walter.internal.lan            3c:ec:ef:12:34:56  10.88.0.17'
+            '       BMC              -\n'))
+
+    def test_bmc_inventory_with_properties(self):
+        self.assertOutput(['-b', '-e', '-p', 'device_type', '*'], (
+            'pve1                            ac:1f:6b:00:00:99  '
+            '{device_type=x11-generic}\n'
+            'walter.internal.lan             3c:ec:ef:12:34:56  '
+            '{device_type=x11-generic}\n'))
+        self.assertOutput(['-b', '-p', 'serial', '*'], (
+            # pve1 has no BMC IP: no line.
+            'walter.internal.lan             10.88.0.17       '
+            '{serial=W1}\n'))
+        self.assertOutput(['-b', '-e', '-v', '-p', 'serial', 'walter'], (
+            'walter.internal.lan            3c:ec:ef:12:34:56  10.88.0.17'
+            '       BMC              -                {serial=W1}\n'))
+
+    def test_vms_have_no_bmc(self):
+        self.assertOutput(['-b', 'walter.example.com'], '')
+        self.assertEqual(
+            self.fake.calls_to('/virtualization/virtual-machines/'),
+            [[('name__isw', 'walter.example.com'), ('brief', 1),
+              ('limit', 1000)]])
+
+    def test_not_with_iface(self):
+        code, out, err = self.nbdig('-b', '-i', 'eth0', 'walter')
+        self.assertEqual(code, 2)
+        self.assertIn("either -b or -i 'IFACE'", err)

@@ -218,6 +218,9 @@ Admin API helpers
     $ nbdig -m 3c:ec:ef:12:34:56  # or the start: -m 3c:ec:ef:12
     10.88.0.17
 
+    $ nbdig -b -e someserver.example.com  # MAC of the BMC
+    3c:ec:ef:12:34:56
+
     $ nbdig -e -x 10.88.0.17  # and back again
     3c:ec:ef:12:34:56
 

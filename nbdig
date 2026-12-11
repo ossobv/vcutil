@@ -26,7 +26,10 @@
 #     walter.internal.lan       3c:ec:ef:12:34:56  10.88.0.17   BMC  -
 #     walter2.internal.lan      3c:ec:ef:12:34:78  10.88.0.18   BMC  -
 #
-#     $ nbdig -e -i bmc 'rack12-*'  # MACs instead of IPs
+#     $ nbdig -b walter.internal.lan  # the BMC IP
+#     10.88.0.17
+#
+#     $ nbdig -e -b 'rack12-*'  # MACs instead of IPs
 #     3c:ec:ef:12:34:56
 #     3c:ec:ef:12:34:78
 #
@@ -410,6 +413,7 @@ class Network(namedtuple('Network', 'prefix description children')):
 
 class ThinNetboxWrapper:
     NB_DEVS = '/dcim/devices/'
+    NB_DCIM_IFACES = '/dcim/interfaces/'
     NB_IPADDR = '/ipam/ip-addresses/'
     NB_MACS = '/dcim/mac-addresses/'  # NetBox 4.2+
     NB_PREFIX = '/ipam/prefixes/'
@@ -496,7 +500,7 @@ class ThinNetboxWrapper:
 
     def find_hostname(
             self, hostfragment, load_interfaces, load_properties,
-            load_ethers=False):
+            load_ethers=False, bmc_only=False):
         if '*' in hostfragment or '?' in hostfragment:
             params = [
                 ('name__ic', part)
@@ -551,11 +555,19 @@ class ThinNetboxWrapper:
             else:
                 ethers_by_id = {}
 
+            if not bmc_only:
+                bmc_ifaces_by_id = None
+            elif lookup_key == 'device_id':
+                bmc_ifaces_by_id = self._find_bmc_interfaces(ids)
+            else:
+                continue  # VMs have no BMCs
+
             for dev_or_vm in self._get_by_ids(pth, ids):
                 hosts.append(self._nb_device_or_vm_to_host(
                     dev_or_vm, interfaces_by_id=interfaces_by_id,
                     show_properties=show_properties,
-                    ethers_by_id=ethers_by_id))
+                    ethers_by_id=ethers_by_id,
+                    bmc_ifaces_by_id=bmc_ifaces_by_id))
 
         # Sort, and cope with Nones.
         hosts.sort(key=(lambda x: (x.name or '')))
@@ -563,7 +575,8 @@ class ThinNetboxWrapper:
         return hosts
 
     def _nb_device_or_vm_to_host(
-            self, info, interfaces_by_id, show_properties, ethers_by_id=None):
+            self, info, interfaces_by_id, show_properties, ethers_by_id=None,
+            bmc_ifaces_by_id=None):
 
         name = info['name']
         ip_addresses = []
@@ -599,10 +612,55 @@ class ThinNetboxWrapper:
                     else ip for ip in ether.ip_addresses])
                 for ether in ethers]
 
+        if bmc_ifaces_by_id is not None:
+            ip_addresses, ethers = self._only_bmc(
+                info, bmc_ifaces_by_id.get(info['id'], set()),
+                ip_addresses, ethers)
+
         details = self._details(info, show_properties)
         return Host(
             name=name, ip_addresses=ip_addresses, details=details,
             ethers=ethers)
+
+    @staticmethod
+    def _only_bmc(info, bmc_ifaces, ip_addresses, ethers):
+        """
+        Keep only the IPs/ethers on the BMC interfaces of the device
+
+        The interface holding the device oob_ip is a BMC interface as well.
+        """
+        bmc_ifaces = set(bmc_ifaces)
+        if info.get('oob_ip'):
+            oob_address = data_netstr2ip(info['oob_ip']['address'])
+            all_ips = list(ip_addresses)
+            for ether in ethers:
+                all_ips.extend(ether.ip_addresses)
+            bmc_ifaces.update(
+                ip.iface for ip in all_ips
+                if ip.address == oob_address and ip.iface != '?')
+        return (
+            [ip for ip in ip_addresses if ip.iface in bmc_ifaces],
+            [ether for ether in ethers if ether.iface in bmc_ifaces])
+
+    def _find_bmc_interfaces(self, ids):
+        """
+        Get the names of the BMC interfaces of the devices
+
+        Like nblint device-bmcs (ossobv/nbtools), a BMC interface is one
+        named BMC (any case) or one flagged mgmt_only. (Or the one holding
+        the device oob_ip, see _only_bmc().)
+
+        Returns {device_id: {iface_name, ...}}.
+        """
+        bmc_ifaces_by_id = {}
+        for ids_chunk in id_chunks(ids):
+            for bmc_filter in (('mgmt_only', 'true'), ('name__ie', 'bmc')):
+                params = [('device_id', id_) for id_ in ids_chunk]
+                params.extend([bmc_filter, ('brief', 1), ('limit', 1000)])
+                for iface in self._get_paged(self.NB_DCIM_IFACES, params):
+                    bmc_ifaces_by_id.setdefault(
+                        iface['device']['id'], set()).add(iface['name'])
+        return bmc_ifaces_by_id
 
     def _details(self, info, show_properties):
         def kv(k, v):
@@ -1083,14 +1141,14 @@ def only_matching_interfaces(hosts, interface_match):
     return ret
 
 
-def show_macs(hosts, interface_match=None):
+def show_macs(hosts, interface_match=None, primary_only=False):
     """
-    Show the MACs of the matching interfaces; or, without interface_match,
+    Show the MACs of the matching interfaces; or, with primary_only,
     the MACs of the interface holding the primary IP
     """
     macs = []
     for host in hosts:
-        if interface_match is None:
+        if primary_only:
             macs.extend(host.primary_macs)
         else:
             macs.extend(
@@ -1224,11 +1282,12 @@ def shows_properties(load_properties):
 
 def do_interface_lookup(
         nb, hostfragment, interface_match, load_properties, verbose=False,
-        ether=False):
+        ether=False, bmc_only=False):
 
     hosts = nb.find_hostname(
         hostfragment, load_interfaces=(not ether),
-        load_properties=load_properties, load_ethers=ether)
+        load_properties=load_properties, load_ethers=ether,
+        bmc_only=bmc_only)
     if not hosts:
         print('not found', file=stderr)
         return
@@ -1272,7 +1331,7 @@ def do_forward_lookup(
         show_name_addr_extra(hosts, ether=ether)
     elif ether:
         # There is only one host: the MAC(s) of the primary IP interface.
-        show_macs(hosts)
+        show_macs(hosts, primary_only=True)
     else:
         # There is only one host, but the function functions the same.
         show_ipaddresses(hosts)
@@ -1398,6 +1457,10 @@ def main():
         '-t', '--tree', action='store_true', help='show network tree for -x')
     parser.add_argument('-x', metavar='NET', help='reverse lookup (IP or net)')
     parser.add_argument(
+        '-b', '--bmc', action='store_true',
+        help=('BMC interface lookup: like -i, but for the interfaces named '
+              'BMC, flagged mgmt_only, or holding the oob_ip'))
+    parser.add_argument(
         '-e', '--ether', action='store_true',
         help=('show MAC addresses instead of IPs for host/interface '
               'lookups, or instead of names for -x; with -v both'))
@@ -1425,6 +1488,10 @@ def main():
         parser.error(f"supply one of {', '.join(lookups)}, not several")
     elif not lookups:
         parser.error("requires at least one argument")
+    if args.bmc and args.iface is not None:
+        parser.error("supply either -b or -i 'IFACE', not both")
+    if args.bmc and args.hostfragment is None:
+        parser.error("-b applies to host lookups only")
     if args.ether and args.mac is not None:
         parser.error("-e applies to host/interface/reverse lookups only")
     if args.ether and args.tree:
@@ -1443,7 +1510,11 @@ def main():
     nb = ThinNetboxWrapper(config, family=args.family)
     try:
         if args.hostfragment is not None:
-            if args.iface is None:
+            if args.bmc:
+                do_interface_lookup(
+                    nb, args.hostfragment, None, args.property,
+                    verbose=args.verbose, ether=args.ether, bmc_only=True)
+            elif args.iface is None:
                 do_forward_lookup(
                     nb, args.hostfragment, args.property, verbose=args.verbose,
                     ether=args.ether)
