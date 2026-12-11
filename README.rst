@@ -218,6 +218,9 @@ Admin API helpers
     $ nbdig -m 3c:ec:ef:12:34:56  # or the start: -m 3c:ec:ef:12
     10.88.0.17
 
+    $ nbdig -e -x 10.88.0.17  # and back again
+    3c:ec:ef:12:34:56
+
   This is only useful if you're using *NetBox* as your source of truth.
 
 * ``zabdig`` - Like (DNS) dig, but uses the `Zabbix <https://www.zabbix.com/>`_

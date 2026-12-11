@@ -16,12 +16,19 @@
 #     $ nbdig -x 10.32.1.5
 #     walter.internal.lan
 #
+#     $ nbdig -x 10.32.1.5 -e  # the MAC of the interface holding the IP
+#     00:25:90:aa:bb:01
+#
 #     $ nbdig -m 3c:ec:ef:12:34:56  # or 3CECEF123456, or 3cec.ef12.3456
 #     10.88.0.17
 #
 #     $ nbdig -m 3c:ec:ef:12 -v  # MACs starting with; e.g. same batch
 #     walter.internal.lan       3c:ec:ef:12:34:56  10.88.0.17   BMC  -
 #     walter2.internal.lan      3c:ec:ef:12:34:78  10.88.0.18   BMC  -
+#
+#     $ nbdig -e -i bmc 'rack12-*'  # MACs instead of IPs
+#     3c:ec:ef:12:34:56
+#     3c:ec:ef:12:34:78
 #
 #     $ nbdig -x 10.32.1.0/24 -t
 #     10.32.0.0/22                    ROOT
@@ -370,6 +377,15 @@ class Host(namedtuple('Host', 'name ip_addresses details ethers')):
             self.details.replace('{', '').replace('}', ''))
 
     @property
+    def primary_macs(self):
+        """
+        The MACs of the interface holding the primary IP
+        """
+        return [
+            ether.mac for ether in self.ethers
+            if any(ip.is_primary for ip in ether.ip_addresses)]
+
+    @property
     def safename(self):
         name = self.name or '-'             # was: '<null>'
         return self.WS_RE.sub(' ', name)    # for: awk -F '  +' '{print $2}'
@@ -478,7 +494,9 @@ class ThinNetboxWrapper:
             assert pages['next'] is None, NotImplemented  # pagination
             yield from pages['results']
 
-    def find_hostname(self, hostfragment, load_interfaces, load_properties):
+    def find_hostname(
+            self, hostfragment, load_interfaces, load_properties,
+            load_ethers=False):
         if '*' in hostfragment or '?' in hostfragment:
             params = [
                 ('name__ic', part)
@@ -528,10 +546,16 @@ class ThinNetboxWrapper:
             else:
                 interfaces_by_id = {}
 
+            if load_ethers:
+                ethers_by_id = self._find_ethers(lookup_key, ids)
+            else:
+                ethers_by_id = {}
+
             for dev_or_vm in self._get_by_ids(pth, ids):
                 hosts.append(self._nb_device_or_vm_to_host(
                     dev_or_vm, interfaces_by_id=interfaces_by_id,
-                    show_properties=show_properties))
+                    show_properties=show_properties,
+                    ethers_by_id=ethers_by_id))
 
         # Sort, and cope with Nones.
         hosts.sort(key=(lambda x: (x.name or '')))
@@ -539,7 +563,7 @@ class ThinNetboxWrapper:
         return hosts
 
     def _nb_device_or_vm_to_host(
-            self, info, interfaces_by_id, show_properties):
+            self, info, interfaces_by_id, show_properties, ethers_by_id=None):
 
         name = info['name']
         ip_addresses = []
@@ -567,8 +591,18 @@ class ThinNetboxWrapper:
             ipv = f'IPv{self._family}' if self._family else 'IP'
             warn(f'{name}: no primary {ipv} set')
 
+        ethers = (ethers_by_id or {}).get(info['id'], [])
+        if primary_ip is not None:
+            ethers = [
+                ether._replace(ip_addresses=[
+                    ip.as_primary() if ip.address == primary_ip.address
+                    else ip for ip in ether.ip_addresses])
+                for ether in ethers]
+
         details = self._details(info, show_properties)
-        return Host(name=name, ip_addresses=ip_addresses, details=details)
+        return Host(
+            name=name, ip_addresses=ip_addresses, details=details,
+            ethers=ethers)
 
     def _details(self, info, show_properties):
         def kv(k, v):
@@ -585,6 +619,43 @@ class ThinNetboxWrapper:
 
         return ' '.join(kv(k, v) for k, v in self._nb_extract_properties(
             info, show_properties))
+
+    def _find_ethers(self, lookup_key, ids):
+        """
+        Get the MACs (and their IPs) of the devices or VMs
+
+        Returns {device_or_vm_id: [Ether, ...]}.
+        """
+        assert lookup_key in ('device_id', 'virtual_machine_id'), lookup_key
+        lookup_short = lookup_key[0:-3]  # 'device', 'virtual_machine'
+
+        records = []
+        for ids_chunk in id_chunks(ids):
+            params = [(lookup_key, id_) for id_ in ids_chunk]
+            params.append(('limit', 1000))
+            records.extend(self._get_paged(self.NB_MACS, params))
+
+        ethers_by_id = {}
+        for rec, ether in self._mac_records_to_ethers(records):
+            host_id = rec['assigned_object'][lookup_short]['id']
+            ethers_by_id.setdefault(host_id, []).append(ether)
+        for ethers in ethers_by_id.values():
+            ethers.sort(key=(lambda x: (x.iface or '', x.mac)))
+        return ethers_by_id
+
+    def _mac_records_to_ethers(self, mac_records):
+        """
+        Yield (record, Ether) for each /dcim/mac-addresses/ record
+        """
+        ips_by_iface = self._find_ips_by_interface(mac_records)
+        for rec in mac_records:
+            assignment = rec.get('assigned_object')
+            iface = assignment['name'] if assignment else None
+            yield rec, Ether(
+                mac=data_str2mac(rec['mac_address']), iface=iface,
+                ip_addresses=ips_by_iface.get(
+                    (rec['assigned_object_type'], rec['assigned_object_id']),
+                    []))
 
     def _find_interfaces(self, lookup_key, ids):
         assert lookup_key in ('device_id', 'virtual_machine_id'), lookup_key
@@ -740,20 +811,6 @@ class ThinNetboxWrapper:
             return [host for owner, host in owned_hosts]
         return self._add_owner_properties(owned_hosts, load_properties)
 
-    def _mac_records_to_ethers(self, mac_records):
-        """
-        Yield (record, Ether) for each /dcim/mac-addresses/ record
-        """
-        ips_by_iface = self._find_ips_by_interface(mac_records)
-        for rec in mac_records:
-            assignment = rec.get('assigned_object')
-            iface = assignment['name'] if assignment else None
-            yield rec, Ether(
-                mac=data_str2mac(rec['mac_address']), iface=iface,
-                ip_addresses=ips_by_iface.get(
-                    (rec['assigned_object_type'], rec['assigned_object_id']),
-                    []))
-
     def _find_ips_by_interface(self, mac_records):
         """
         Get the IPs of the interfaces the MAC records are assigned to
@@ -784,7 +841,7 @@ class ThinNetboxWrapper:
                 x.address.__class__.__name__, x.address, x.vrf or '')))
         return ips_by_iface
 
-    def find_ip_address(self, cidr, load_properties=None):
+    def find_ip_address(self, cidr, load_properties=None, load_ethers=False):
         if isinstance(cidr, IPv6Network):
             is_net = (cidr.prefixlen != 128)
         elif isinstance(cidr, IPv4Network):
@@ -802,10 +859,50 @@ class ThinNetboxWrapper:
             print(f'error: {e}', file=stderr)
             print('input: {}'.format(dumps(pages)), file=stderr)
             raise
+        if load_ethers:
+            owned_hosts = self._add_ip_ethers(pages['results'], owned_hosts)
 
         if not load_properties:
             return [host for owner, host in owned_hosts]
         return self._add_owner_properties(owned_hosts, load_properties)
+
+    def _add_ip_ethers(self, addresses, owned_hosts):
+        """
+        Set Host.ethers to the MACs of the interface holding the IP
+
+        The addresses are the /ipam/ip-addresses/ records that
+        _find_ip_address() turned into the owned_hosts, in the same order.
+        Addresses that are not on an interface (or on one without a MAC)
+        get no ethers.
+        """
+        records = []
+        for object_type, lookup_key in (
+                ('dcim.interface', 'interface_id'),
+                ('virtualization.vminterface', 'vminterface_id')):
+            iface_ids = sorted(set(
+                address['assigned_object_id'] for address in addresses
+                if address['assigned_object_type'] == object_type))
+            for ids_chunk in id_chunks(iface_ids):
+                params = [(lookup_key, id_) for id_ in ids_chunk]
+                params.append(('limit', 1000))
+                records.extend(self._get_paged(self.NB_MACS, params))
+
+        macs_by_iface = {}
+        for rec in records:
+            key = (rec['assigned_object_type'], rec['assigned_object_id'])
+            macs_by_iface.setdefault(key, set()).add(
+                data_str2mac(rec['mac_address']))
+
+        ret = []
+        for address, (owner, host) in zip(addresses, owned_hosts):
+            key = (address['assigned_object_type'],
+                   address['assigned_object_id'])
+            ethers = [
+                Ether(mac=mac, iface=host.ip_addresses[0].iface,
+                      ip_addresses=host.ip_addresses)
+                for mac in sorted(macs_by_iface.get(key, ()))]
+            ret.append((owner, host._replace(ethers=ethers)))
+        return ret
 
     def _add_owner_properties(self, owned_hosts, load_properties):
         """
@@ -968,7 +1065,7 @@ def show_ipaddresses(hosts, interface_match=None):
 
 def only_matching_interfaces(hosts, interface_match):
     """
-    Keep only the IPs on matching interfaces, and the hosts with any
+    Keep only the IPs/ethers on matching interfaces, and the hosts with any
     """
     ret = []
     for host in hosts:
@@ -977,14 +1074,40 @@ def only_matching_interfaces(hosts, interface_match):
             if iface_matches(interface_match, ip.iface)], key=(lambda x: (
                 not x.is_primary, x.address.__class__.__name__,
                 x.address, x.vrf or '', x.iface)))
-        if ip_addresses:
-            ret.append(host._replace(ip_addresses=ip_addresses))
+        ethers = [
+            ether for ether in host.ethers
+            if iface_matches(interface_match, ether.iface)]
+        if ip_addresses or ethers:
+            ret.append(host._replace(
+                ip_addresses=ip_addresses, ethers=ethers))
     return ret
 
 
-def show_name_addr_extra(hosts):
+def show_macs(hosts, interface_match=None):
+    """
+    Show the MACs of the matching interfaces; or, without interface_match,
+    the MACs of the interface holding the primary IP
+    """
+    macs = []
     for host in hosts:
-        addr = ' '.join(str(ip.address) for ip in host.ip_addresses) or '-'
+        if interface_match is None:
+            macs.extend(host.primary_macs)
+        else:
+            macs.extend(
+                ether.mac for ether in host.ethers
+                if iface_matches(interface_match, ether.iface))
+    if macs:
+        print('\n'.join(macs))
+
+
+def show_name_addr_extra(hosts, ether=False, primary_only=True):
+    for host in hosts:
+        if ether and primary_only:
+            addr = ' '.join(host.primary_macs) or '-'
+        elif ether:
+            addr = ' '.join(ether.mac for ether in host.ethers) or '-'
+        else:
+            addr = ' '.join(str(ip.address) for ip in host.ip_addresses) or '-'
         print(f'{host.safename!s:30}  {addr!s:15}  {host.optdetails}'.rstrip())
 
 
@@ -1100,49 +1223,67 @@ def shows_properties(load_properties):
 
 
 def do_interface_lookup(
-        nb, hostfragment, interface_match, load_properties, verbose=False):
+        nb, hostfragment, interface_match, load_properties, verbose=False,
+        ether=False):
 
     hosts = nb.find_hostname(
-        hostfragment, load_interfaces=True, load_properties=load_properties)
+        hostfragment, load_interfaces=(not ether),
+        load_properties=load_properties, load_ethers=ether)
     if not hosts:
         print('not found', file=stderr)
         return
 
     # With -v, -p properties replace the dns_name/description column.
-    if verbose:
+    if ether and verbose:
+        show_name_mac_addr_iface_vrf(hosts, interface_match)
+    elif verbose:
         show_name_addr_iface_vrf(hosts, interface_match)
     elif shows_properties(load_properties):
-        show_name_addr_extra(only_matching_interfaces(hosts, interface_match))
+        show_name_addr_extra(
+            only_matching_interfaces(hosts, interface_match),
+            ether=ether, primary_only=False)
+    elif ether:
+        show_macs(hosts, interface_match)
     else:
         show_ipaddresses(hosts, interface_match)
 
 
-def do_forward_lookup(nb, hostfragment, load_properties, verbose=False):
+def do_forward_lookup(
+        nb, hostfragment, load_properties, verbose=False, ether=False):
     hosts = nb.find_hostname(
-        hostfragment, load_interfaces=False, load_properties=load_properties)
+        hostfragment, load_interfaces=False, load_properties=load_properties,
+        load_ethers=ether)
 
     if not hosts:
         print('not found', file=stderr)
         return
 
-    if shows_properties(load_properties) or not (len(hosts) == 1 and (
+    listing = verbose or shows_properties(load_properties) or not (
+        len(hosts) == 1 and (
             # exact match?
             hostfragment == hosts[0].name or
             # intentional * for exact match?
-            '*' in hostfragment or '?' in hostfragment)):
-        verbose = True
+            '*' in hostfragment or '?' in hostfragment))
 
-    if verbose:
-        show_name_addr_extra(hosts)
+    if ether and verbose:
+        # All MACs, with their IPs.
+        show_name_mac_addr_iface_vrf(hosts)
+    elif listing:
+        show_name_addr_extra(hosts, ether=ether)
+    elif ether:
+        # There is only one host: the MAC(s) of the primary IP interface.
+        show_macs(hosts)
     else:
         # There is only one host, but the function functions the same.
         show_ipaddresses(hosts)
 
 
 def do_reverse_lookup(
-        nb, ip_or_cidr, load_properties=None, tree=False, verbose=False):
+        nb, ip_or_cidr, load_properties=None, tree=False, verbose=False,
+        ether=False):
     if not tree:
-        hosts = nb.find_ip_address(user_str2net(ip_or_cidr), load_properties)
+        hosts = nb.find_ip_address(
+            user_str2net(ip_or_cidr), load_properties, load_ethers=ether)
         networks = None
     elif load_properties:
         raise NotImplementedError('-x -t with -p not implemented')
@@ -1157,7 +1298,10 @@ def do_reverse_lookup(
         print('not found', file=stderr)
         return
 
-    if verbose:
+    if ether:
+        assert hosts and not networks
+        show_reverse_ethers(hosts, load_properties, verbose)
+    elif verbose:
         assert hosts and not networks
         show_name_addr_iface_vrf(hosts)
     elif hosts and shows_properties(load_properties):
@@ -1174,6 +1318,38 @@ def do_reverse_lookup(
                 print_nets(net.children, indent=(indent + '  '))
 
         print_nets(networks)
+
+
+def show_reverse_ethers(hosts, load_properties, verbose):
+    """
+    Show the MACs of the interfaces holding the IPs (-x IP -e)
+
+    Like -m MAC shows IPs in MAC order, this shows MACs in IP order.
+    """
+    if verbose:
+        # Keep the IPs without MAC in the listing, with a '-' MAC.
+        show_name_mac_addr_iface_vrf([
+            host if host.ethers else host._replace(ethers=[Ether(
+                mac='-', iface=host.ip_addresses[0].iface,
+                ip_addresses=host.ip_addresses)])
+            for host in hosts])
+        return
+
+    if shows_properties(load_properties):
+        show_name_addr_extra(hosts, ether=True, primary_only=False)
+        return
+
+    macs = []
+    for host in hosts:
+        if not host.ethers:
+            ip = host.ip_addresses[0]
+            where = ':'.join(
+                i for i in (host.name, ip.iface) if i) or 'unassigned'
+            print(f'{ip.address} ({where}): no MAC address', file=stderr)
+        macs.extend(
+            ether.mac for ether in host.ethers if ether.mac not in macs)
+    if macs:
+        print('\n'.join(macs))
 
 
 def formatwarning(message, category, filename, lineno, line=None):
@@ -1222,6 +1398,10 @@ def main():
         '-t', '--tree', action='store_true', help='show network tree for -x')
     parser.add_argument('-x', metavar='NET', help='reverse lookup (IP or net)')
     parser.add_argument(
+        '-e', '--ether', action='store_true',
+        help=('show MAC addresses instead of IPs for host/interface '
+              'lookups, or instead of names for -x; with -v both'))
+    parser.add_argument(
         '-m', '--mac', metavar='MAC',
         help=('MAC address lookup; also takes the start of a MAC (at '
               'least the vendor part), to find e.g. a batch of machines'))
@@ -1245,6 +1425,10 @@ def main():
         parser.error(f"supply one of {', '.join(lookups)}, not several")
     elif not lookups:
         parser.error("requires at least one argument")
+    if args.ether and args.mac is not None:
+        parser.error("-e applies to host/interface/reverse lookups only")
+    if args.ether and args.tree:
+        parser.error("-e does not apply to -t: a tree shows networks")
     if args.x is not None and args.family is not None:
         parser.error("-4/-6 do not apply to -x: the address picks the family")
 
@@ -1261,15 +1445,16 @@ def main():
         if args.hostfragment is not None:
             if args.iface is None:
                 do_forward_lookup(
-                    nb, args.hostfragment, args.property, verbose=args.verbose)
+                    nb, args.hostfragment, args.property, verbose=args.verbose,
+                    ether=args.ether)
             else:
                 do_interface_lookup(
                     nb, args.hostfragment, args.iface, args.property,
-                    verbose=args.verbose)
+                    verbose=args.verbose, ether=args.ether)
         elif args.x is not None:
             do_reverse_lookup(
                 nb, args.x, args.property, tree=args.tree,
-                verbose=args.verbose)
+                verbose=args.verbose, ether=args.ether)
         elif args.mac is not None:
             do_mac_lookup(nb, args.mac, args.property, verbose=args.verbose)
         else:

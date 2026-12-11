@@ -238,6 +238,15 @@ class FakeNetbox(object):
 
     def _get_macs(self, path, params):
         macs = self.mac_addresses
+        for key, kind in (
+                ('device_id', 'device'),
+                ('virtual_machine_id', 'virtual_machine')):
+            ids = [int(v) for v in self._multi(params, key)]
+            if ids:
+                macs = [
+                    m for m in macs if m['assigned_object'] and
+                    kind in m['assigned_object'] and
+                    m['assigned_object'][kind]['id'] in ids]
         for key in ('interface_id', 'vminterface_id'):
             ids = [int(v) for v in self._multi(params, key)]
             if ids:
@@ -249,8 +258,9 @@ class FakeNetbox(object):
                     if m['assigned_object_type'] == object_type and
                     m['assigned_object_id'] in ids]
         return [
-            m for m in macs if self._match_common(
-                m, params, skip=('interface_id', 'vminterface_id'))]
+            m for m in macs if self._match_common(m, params, skip=(
+                'interface_id', 'vminterface_id', 'device_id',
+                'virtual_machine_id'))]
 
     def _get_ips(self, path, params):
         ips = self.ip_addresses
@@ -876,3 +886,103 @@ class MacLookupTest(NbdigTestCase):
         code, out, err = self.nbdig('-m', '3cecef', 'walter')
         self.assertEqual(code, 2)
         self.assertIn("supply one of 'hostfragment', -m 'MAC'", err)
+
+
+class EtherTest(NbdigTestCase):
+    def test_host_shows_primary_interface_mac(self):
+        self.assertOutput(['-e', 'walter.internal.lan'], '00:25:90:aa:bb:01\n')
+        self.assertOutput(
+            ['--ether', 'walter.example.com'], '52:54:00:00:00:01\n')
+
+    def test_host_list_shows_macs_instead_of_ips(self):
+        self.assertOutput(['-e', 'walter'], (
+            'walter.example.com              52:54:00:00:00:01\n'
+            'walter.internal.lan             00:25:90:aa:bb:01\n'))
+
+    def test_host_list_with_properties(self):
+        self.assertOutput(['-e', '-p', 'status=offline', 'p'], (
+            'pve1                            ac:1f:6b:00:00:01  '
+            '{status=offline}\n'))
+
+    def test_verbose_shows_all_macs_and_ips(self):
+        self.assertOutput(['-e', '-v', 'walter.internal.lan'], (
+            'walter.internal.lan            3c:ec:ef:12:34:56  10.88.0.17'
+            '       BMC              -\n'
+            'walter.internal.lan            00:25:90:aa:bb:01 [10.32.1.5]'
+            '       eth0             -\n'
+            'walter.internal.lan            00:25:90:aa:bb:02  -'
+            '                eth1             -\n'))
+
+    def test_iface(self):
+        self.assertOutput(
+            ['-e', '-i', 'bmc', 'walter.internal.lan'], '3c:ec:ef:12:34:56\n')
+        self.assertOutput(['-e', '-i', 'eth', 'walter.internal.lan'], (
+            '00:25:90:aa:bb:01\n'
+            '00:25:90:aa:bb:02\n'))
+
+    def test_iface_without_ip_is_listed(self):
+        self.assertOutput(['-e', '-v', '-i', 'ipmi', 'pve1'], (
+            'pve1                           ac:1f:6b:00:00:99  -'
+            '                ipmi             -\n'))
+
+    def test_family_picks_primary(self):
+        self.assertOutput(['-e', '-4', '-v', 'walter.example.com'], (
+            'walter.example.com             52:54:00:00:00:01 '
+            '[123.123.123.123] eth0             -\n'))
+
+    def test_macs_are_fetched_per_host(self):
+        self.nbdig('-e', 'walter.internal.lan')
+        walter = self.fake.devices[0]
+        self.assertEqual(
+            self.fake.calls_to('/dcim/mac-addresses/'),
+            [[('device_id', walter['id']), ('limit', 1000)]])
+
+    def test_reverse_ip_shows_mac(self):
+        self.assertOutput(['-e', '-x', '10.32.1.5'], '00:25:90:aa:bb:01\n')
+        self.assertOutput(['-e', '-x', '10.88.0.17'], '3c:ec:ef:12:34:56\n')
+        self.assertOutput(['-e', '-x', '2001:db8::5'], '52:54:00:00:00:01\n')
+
+    def test_reverse_net_shows_macs_in_ip_order(self):
+        code, out, err = self.nbdig('-e', '-x', '10.32.1.0/24')
+        self.assertEqual(out, (
+            '00:25:90:aa:bb:01\n'
+            'ac:1f:6b:00:00:01\n'))
+        self.assertEqual(
+            err, '10.32.1.99 (printer.lan): no MAC address\n')
+
+    def test_reverse_verbose(self):
+        self.assertOutput(['-e', '-v', '-x', '10.32.1.0/24'], (
+            'walter.internal.lan            00:25:90:aa:bb:01  10.32.1.5'
+            '        eth0             -\n'
+            'pve1                           ac:1f:6b:00:00:01  10.32.1.7'
+            '        eno1             -                "pve1.lan"\n'
+            'printer.lan                    -                  10.32.1.99'
+            '       -                -                "printer"\n'))
+
+    def test_reverse_with_properties(self):
+        self.assertOutput(['-e', '-x', '10.32.1.0/24', '-p', 'status'], (
+            'walter.internal.lan             00:25:90:aa:bb:01  '
+            '{status=active}\n'
+            'pve1                            ac:1f:6b:00:00:01  '
+            '{status=offline}\n'
+            'printer.lan                     -\n'))
+        self.assertOutput(
+            ['-e', '-x', '10.32.1.0/24', '-p', 'status=offline'],
+            'ac:1f:6b:00:00:01\n')
+
+    def test_reverse_macs_are_fetched_per_interface(self):
+        self.nbdig('-e', '-x', '10.32.1.5')
+        eth0 = self.fake.interfaces[0]
+        self.assertEqual(
+            self.fake.calls_to('/dcim/mac-addresses/'),
+            [[('interface_id', eth0['id']), ('limit', 1000)]])
+
+    def test_not_with_mac_lookup(self):
+        code, out, err = self.nbdig('-e', '-m', '3c:ec:ef:12:34:56')
+        self.assertEqual(code, 2)
+        self.assertIn('-e applies to host/interface/reverse lookups', err)
+
+    def test_not_with_tree(self):
+        code, out, err = self.nbdig('-e', '-t', '-x', '10.32.1.0/24')
+        self.assertEqual(code, 2)
+        self.assertIn('-e does not apply to -t', err)
